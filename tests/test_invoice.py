@@ -1,4 +1,4 @@
-"""Invoice rendering, atomic numbering and the date-only Streamlit workflow."""
+"""Invoice rendering, input validation, atomic numbering and the Streamlit workflow."""
 
 import io
 import threading
@@ -47,7 +47,7 @@ class InvoiceTests(unittest.TestCase):
                 self.assertEqual(pdf.pages[0].mediabox, source.pages[0].mediabox)
                 text = pdf.pages[0].extract_text()
                 self.assertIn(invoice.CUSTOMER, text)
-                self.assertIn(invoice.DESCRIPTION, text)
+                self.assertIn(invoice.DEFAULT_DESCRIPTION, text)
                 self.assertIn("17 November 2026", text)
                 self.assertEqual(text.count("$85.00 SGD"), 3)
                 self.assertIn("A1B2C-20261117" if append_date else "A1B2C\n", text)
@@ -56,6 +56,55 @@ class InvoiceTests(unittest.TestCase):
                 # Original embedded artwork and payment details are kept byte-for-byte.
                 self.assertEqual(pdf.pages[0]["/Resources"]["/XObject"]["/I0"].get_data(),
                                  source.pages[0]["/Resources"]["/XObject"]["/I0"].get_data())
+
+    def test_pdf_uses_custom_description_and_amount(self):
+        result = invoice.render_invoice_pdf("A1B2C", date(2026, 11, 17), description="  Website\n retainer – December  ",
+                                            amount_cents=123450)
+        text = PdfReader(io.BytesIO(result)).pages[0].extract_text()
+        self.assertIn("Website retainer – December", text)
+        self.assertNotIn(invoice.DEFAULT_DESCRIPTION, text)
+        self.assertEqual(text.count("$1,234.50 SGD"), 3)
+        self.assertNotIn("$85.00", text)
+
+    def test_long_description_shrinks_to_fit_and_largest_amount_fits(self):
+        long_text = "CrisisRadar with Browserbase Pro - Oyoshi - Monthly retainer and support"
+        self.assertLess(invoice.description_font_size(long_text), 14)
+        self.assertEqual(invoice.description_font_size(invoice.DEFAULT_DESCRIPTION), 14)
+        result = invoice.render_invoice_pdf("A1B2C", date(2026, 11, 17), description=long_text,
+                                            amount_cents=invoice.MAX_AMOUNT_CENTS)
+        text = PdfReader(io.BytesIO(result)).pages[0].extract_text()
+        self.assertIn(long_text, text)
+        self.assertEqual(text.count("$999,999.99 SGD"), 3)
+
+    def test_invalid_description_and_amount_are_rejected(self):
+        for description in ["", "   ", None, 12, "x" * (invoice.MAX_DESCRIPTION_LENGTH + 1),
+                            "W" * invoice.MAX_DESCRIPTION_LENGTH, "Logo design ✓", "Logo 中文",
+                            "Tab\x00control"]:
+            with self.subTest(description=description), self.assertRaises(ValueError):
+                invoice.normalize_description(description)
+        for amount in [0, -100, invoice.MAX_AMOUNT_CENTS + 1, 85.0, "8500", None, True]:
+            with self.subTest(amount=amount), self.assertRaises(ValueError):
+                invoice.validate_amount_cents(amount)
+        self.assertEqual(invoice.format_amount(1), "$0.01 SGD")
+        self.assertEqual(invoice.format_amount(100000), "$1,000.00 SGD")
+
+    def test_invalid_inputs_never_reserve_a_number(self):
+        registry = Registry()
+        with patch.object(invoice, "render_invoice_pdf") as render:
+            for kwargs in ({"description": " "}, {"amount_cents": 0}):
+                with self.subTest(**kwargs), self.assertRaises(ValueError):
+                    invoice.create_invoice(registry, "a@example.com", date.today(), **kwargs)
+        render.assert_not_called()
+        self.assertFalse(registry.rows)
+
+    def test_custom_description_and_amount_are_recorded(self):
+        registry = Registry()
+        result = invoice.create_invoice(registry, "a@example.com", date(2026, 11, 17),
+                                        description=" Setup  fee ", amount_cents=20000)
+        record = registry.rows[result["code"]]
+        self.assertEqual(record["description"], "Setup fee")
+        self.assertEqual(record["amount_cents"], 20000)
+        self.assertEqual(PdfReader(io.BytesIO(result["pdf"])).pages[0].extract_text().count("$200.00 SGD"), 3)
 
     def test_invalid_number_date_and_suffix_are_rejected(self):
         for code, day, append in [("ABCDE1", date.today(), False), ("ZZZZZ", date.today(), False),
@@ -140,12 +189,12 @@ class InvoiceUITests(unittest.TestCase):
         self.assertFalse(list(app.exception))
         return app
 
-    def test_only_date_and_suffix_are_editable_and_loading_does_not_reserve_code(self):
+    def test_defaults_and_loading_does_not_reserve_code(self):
         app = self.app()
         self.assertEqual(app.date_input(key="invoice_date").value, date(2026, 11, 17))
         self.assertEqual(len(app.date_input), 1)
-        self.assertEqual(len(app.text_input), 0)
-        self.assertEqual(len(app.number_input), 0)
+        self.assertEqual(app.text_input(key="invoice_description").value, invoice.DEFAULT_DESCRIPTION)
+        self.assertEqual(app.number_input(key="invoice_amount").value, 85.0)
         self.assertFalse(app.checkbox(key="invoice_append_date").value)
         self.assertEqual(app.metric[0].value, "$85.00")
         self.assertFalse(self.registry.rows)
@@ -174,6 +223,44 @@ class InvoiceUITests(unittest.TestCase):
         self.assertEqual(app.date_input(key="invoice_date").value, date(2026, 11, 17))
         self.assertFalse(app.checkbox(key="invoice_append_date").value)
         self.assertEqual(len(app.get("download_button")), 0)
+
+    def test_custom_description_and_amount_generate_and_reset(self):
+        app = self.app()
+        app.text_input(key="invoice_description").input("Consulting - November").run()
+        app.number_input(key="invoice_amount").set_value(150.5).run()
+        self.assertEqual(app.metric[0].value, "$150.50")
+        app.button(key="invoice_generate").click().run()
+        self.assertFalse(list(app.exception))
+        result = app.session_state["invoice_result"]
+        self.assertEqual(result["description"], "Consulting - November")
+        self.assertEqual(result["amount_cents"], 15050)
+        text = PdfReader(io.BytesIO(result["pdf"])).pages[0].extract_text()
+        self.assertIn("Consulting - November", text)
+        self.assertEqual(text.count("$150.50 SGD"), 3)
+        # Editing either field discards the outdated download.
+        app.text_input(key="invoice_description").input("Consulting - December").run()
+        self.assertEqual(len(app.get("download_button")), 0)
+        app.button(key="invoice_generate").click().run()
+        self.assertEqual(len(app.get("download_button")), 1)
+        app.number_input(key="invoice_amount").set_value(151.0).run()
+        self.assertFalse(list(app.exception))
+        self.assertEqual(len(app.get("download_button")), 0)
+        app.button(key="invoice_generate").click().run()
+        self.assertEqual(len(self.registry.rows), 3)
+        app.button(key="invoice_new").click().run()
+        self.assertEqual(app.text_input(key="invoice_description").value, invoice.DEFAULT_DESCRIPTION)
+        self.assertEqual(app.number_input(key="invoice_amount").value, 85.0)
+
+    def test_invalid_description_blocks_generation(self):
+        app = self.app()
+        app.text_input(key="invoice_description").input("   ").run()
+        self.assertFalse(list(app.exception))
+        self.assertEqual(len(app.error), 1)
+        self.assertTrue(app.button(key="invoice_generate").disabled)
+        app.text_input(key="invoice_description").input("Logo ✓").run()
+        self.assertIn("cannot be printed", app.error[0].value)
+        self.assertTrue(app.button(key="invoice_generate").disabled)
+        self.assertFalse(self.registry.rows)
 
     def test_suffix_change_discards_old_download(self):
         app = self.app()
