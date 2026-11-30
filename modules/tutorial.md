@@ -29,7 +29,7 @@ Run your first end-to-end analysis with a public website article—no social med
 | **Sentiment Trends** | Track **Sentiment over time** (`−100` to `+100`) and **Border tension risk over time** (`0`–`100`), or reset shared timeline history. | Shared across approved users |
 | **Content plan** | Turn up to 30 analyzed records into target keywords, content outlines, drafts, and verification checklists in **English**, **Khmer**, or **Thai**. | Current browser session · CSV/JSON export |
 | **GenCite** | Measure brand share of voice across sampled **Gemini** and **ChatGPT** answers, generate gap-closing recommendations, and save runs. | Private to your account |
-| **Invoices** | Generate an Oyoshi invoice with an editable description, amount and date, and an automatically assigned invoice number. | PDF download · Permanent shared number registry |
+| **Invoices** | Generate an Oyoshi invoice with an editable description, currency (SGD, USD or riel), amount and date, and an automatically assigned invoice number. | PDF download · Permanent shared number registry |
 | **Tutorial** | Browse or search this interactive guide by chapter, subsection, or keyword. | Built-in reference |
 
 ### Navigation, theme & Browserbase usage bar
@@ -329,7 +329,8 @@ Open **Invoices** to create a PDF billed to **MSA MARKETING SOLUTIONS ASIA LTD.*
 supplied template's branding and payment details are preserved.
 
 1. Edit **Description** if needed. It starts as **CrisisRadar with Browserbase Pro - Oyoshi - Monthly**. Use one line of up to 100 characters; longer text is printed in a smaller font. If text cannot fit or contains unsupported characters (such as emoji), an error is shown and **Generate invoice** is disabled.
-2. Edit **Amount (SGD)** if needed. It starts at **85.00** and is used for the line amount, subtotal and total. **Total (SGD)** shows the amount that will be printed.
+2. Choose the **Currency**: **Singapore dollar** (the default), **US dollar** or **Cambodian riel (៛)**.
+3. Enter the **Amount**. SGD starts at **85.00**. USD and riel start empty because amounts are not converted. Dollar amounts have cents (up to 999,999.99); riel is whole riel (up to 999,999,999). The amount is used for the line amount, subtotal and total, printed like `$85.00 SGD`, `$85.00 USD` or `៛350,000 KHR`. **Total** shows the amount that will be printed.
 
 ### Date and invoice number
 
@@ -340,7 +341,7 @@ supplied template's branding and payment details are preserved.
 
 Click **Generate invoice**, then **Download invoice PDF**. The five-character hexadecimal code is generated automatically and reserved across all users so it cannot be reused.
 
-Click **New invoice** to reset the description, amount and date to their defaults. Changing any field or the suffix clears the old download; generating again assigns a new code.
+Click **New invoice** to reset the description, currency, amount and date to their defaults. Changing any field or the suffix clears the old download; generating again assigns a new code.
 
 Keep your downloaded PDFs. Downloads remain available in the current session;
 invoice numbers remain reserved permanently. If generation fails, retry: the app
