@@ -19,10 +19,21 @@ The [CrisisRadar tutorial](modules/tutorial.md) is also available in this reposi
 ## Invoices
 
 Open **Invoices** in the sidebar to download a PDF using the supplied Web Wizards SG
-template. The customer and payment details remain fixed, with **CrisisRadar with
-Browserbase Pro - Oyoshi - Monthly** as the description and **SGD 85.00** for the line amount,
-subtotal and total. Only the invoice date is editable; it defaults to today in
-Singapore. Optionally append that date as `YYYYMMDD` to the generated number.
+template. The customer and payment details remain fixed. The description, amount
+and invoice date are editable. The description defaults to **CrisisRadar with
+Browserbase Pro - Oyoshi - Monthly**. It must be a single line of up to 100 printable
+characters, and the font shrinks to fit longer text. Choose the currency: Singapore
+dollar (default, `$85.00 SGD`), US dollar (`$85.00 USD`) or Cambodian riel
+(`៛350,000 KHR`). Dollar amounts accept 0.01 to 999,999.99. Riel is invoiced in whole riel
+from 1 to 999,999,999. Only SGD has a default amount (85.00); for USD and riel you enter
+the amount, as nothing is converted. The amount is printed as the line amount, subtotal and
+total. The date defaults to today in Singapore. Optionally append that date as `YYYYMMDD`
+to the generated number. Each reservation records the description, currency and amount
+(`amount_minor`: cents for SGD and USD, whole riel for KHR).
+
+The riel sign is drawn with the bundled Noto Sans Khmer font
+(`modules/invoice_assets/fonts`, SIL Open Font License), because the PDF's Helvetica font
+has no ៛ glyph. Only the glyphs used are embedded in each PDF.
 
 Numbers use five random uppercase hexadecimal characters (`0-9`, `A-F`). Each code
 is reserved by an atomic Firestore create in `sensemaker_invoice_numbers/{code}`
@@ -30,9 +41,9 @@ before the PDF is offered for download. Codes are unique across users and dates;
 collisions retry, and database failures never produce an unreserved invoice.
 Keep this registry permanently to prevent number reuse. A five-digit hex code has
 1,048,576 possible values; allocation fails safely after 32 conflicting attempts.
-**New invoice** resets the date to today and assigns a fresh number on generation.
-Changing the date or suffix removes the previous download until a new invoice is
-generated. The bundled template is losslessly compressed from `85-updated.pdf`;
+**New invoice** resets the description, currency, amount and date to their defaults and assigns
+a fresh number on generation. Changing any field or the suffix removes the previous
+download until a new invoice is generated. The bundled template is losslessly compressed from `85-updated.pdf`;
 PDF generation runs locally on the server without an external rendering service.
 
 ## AI provider setup
