@@ -10,6 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 from modules import tiktok
 from modules.collection_jobs import CollectionJob
+from modules.tiktok_remote import SIGN_IN_MINUTES, SignInJob
 
 SCRIPT = ("from dashboard import _render_scrape_workspace\n"
           "from modules.facebook_session import FacebookSession\n"
@@ -181,6 +182,48 @@ class TikTokSignInPanelTests(unittest.TestCase):
             app = AppTest.from_string(self.script).run()
             app.button(key="tiktok_sign_in_btn").click().run()
         self.start.assert_not_called()
+
+
+class TikTokSignInWindowTests(unittest.TestCase):
+    script = ("import streamlit as st\n"
+              "from dashboard import _render_tiktok_sign_in\n"
+              "if 'opened' not in st.session_state:\n"
+              "    st.session_state.opened = True\n"
+              "    st.session_state.tiktok_sign_in_job = 'sign-in-job'\n"
+              "_render_tiktok_sign_in('owner@example.com', busy=False)")
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("modules.auth.verify_access", return_value="owner@example.com"))
+        stack.enter_context(patch("modules.auth.allowed_emails", return_value={"owner@example.com"}))
+        stack.enter_context(patch("dashboard.remote_tiktok_configured", return_value=True))
+        stack.enter_context(patch("dashboard.tiktok_sign_in_status", return_value={"signed_in": False, "busy": False}))
+        stack.enter_context(patch("dashboard.forget_sign_in_job"))
+        self.job = SignInJob()
+        stack.enter_context(patch("dashboard.sign_in_job", return_value=self.job))
+
+    def test_open_window_says_sign_in_saves_itself_and_shows_time_left(self):
+        self.job.status, self.job.live_url = "waiting", "https://www.browserbase.com/devtools?session=private"
+        self.job.closes_at = time.time() + 125
+        app = AppTest.from_string(self.script).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("saves by itself" in message.value for message in app.info))
+        self.assertTrue(any("closes by itself in 2:0" in caption.value for caption in app.caption))
+
+    def test_window_that_ran_out_of_time_warns_instead_of_failing(self):
+        self.job.status, self.job.timed_out = "complete", True
+        app = AppTest.from_string(self.script).run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+        self.assertTrue(any(f"after {SIGN_IN_MINUTES} minutes" in message.value for message in app.warning))
+        self.assertTrue(app.button(key="tiktok_sign_in_btn"))
+
+    def test_sign_in_found_when_time_ran_out_is_saved(self):
+        self.job.status, self.job.timed_out, self.job.signed_in = "complete", True, True
+        app = AppTest.from_string(self.script).run()
+        self.assertTrue(any("sign-in saved" in message.value for message in app.success))
+        self.assertFalse(app.warning)
 
 
 if __name__ == "__main__":

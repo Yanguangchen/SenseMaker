@@ -77,8 +77,8 @@ from modules.tiktok import (
     parse_tiktok_sources, source_label as tiktok_source_label,
 )
 from modules.tiktok_remote import (
-    forget_sign_in_job, forget_tiktok_profile, remote_tiktok_configured, sign_in_job, start_sign_in,
-    tiktok_proxies, tiktok_sign_in_status,
+    SIGN_IN_MINUTES as TIKTOK_SIGN_IN_MINUTES, forget_sign_in_job, forget_tiktok_profile,
+    remote_tiktok_configured, sign_in_job, start_sign_in, tiktok_proxies, tiktok_sign_in_status,
 )
 from modules.website_presets_ui import render_website_presets
 from modules.signals import NON_CONTENT_TYPES, SIGNAL_LABELS, is_analyzable, is_flagged, watch_terms
@@ -2572,9 +2572,14 @@ def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
             st.session_state["tiktok_sign_in_error"] = "The TikTok window ended. Open it again to continue."
         elif job.error:
             st.session_state["tiktok_sign_in_error"] = job.error
+        elif job.signed_in:
+            st.session_state["tiktok_sign_in_notice"] = "TikTok sign-in saved. You can now collect videos."
+        elif job.timed_out:
+            st.session_state["tiktok_sign_in_warning"] = (
+                f"The TikTok window closed after {TIKTOK_SIGN_IN_MINUTES} minutes without a sign-in. Your "
+                "private TikTok profile keeps any puzzle you finished there. Open it again to sign in.")
         else:
             st.session_state["tiktok_sign_in_notice"] = (
-                "TikTok sign-in saved. You can now collect videos." if job.signed_in else
                 "TikTok window closed. Your private TikTok profile keeps any verification you finished there.")
         forget_sign_in_job(email, job_id)
         st.rerun(scope="app")
@@ -2587,8 +2592,12 @@ def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
             job.cancel.set()
         return
     import streamlit.components.v1 as components
-    st.info("Sign in to TikTok below, or finish any puzzle TikTok shows, then click **Save TikTok sign-in**. "
-            "The window stays open for up to four minutes.")
+    st.info("Sign in to TikTok below. Your sign-in saves by itself once TikTok confirms it. "
+            "To finish only a puzzle, solve it, then click **Close window**.")
+    if job.closes_at:
+        left = max(0, int(job.closes_at - time.time()))
+        st.caption(f"This window closes by itself in {left // 60}:{left % 60:02d}. "
+                   "Anything you finished there is kept.")
     if job.notice:
         st.warning(job.notice)
     components.iframe(job.live_url, height=650, scrolling=True)
@@ -2646,6 +2655,8 @@ def _render_tiktok_sign_in(email: str, *, busy: bool) -> None:
     with st.container(border=True, key="tiktok_connection"):
         if st.session_state.get("tiktok_sign_in_notice"):
             st.success(st.session_state.pop("tiktok_sign_in_notice"))
+        if st.session_state.get("tiktok_sign_in_warning"):
+            st.warning(st.session_state.pop("tiktok_sign_in_warning"))
         if st.session_state.get("tiktok_sign_in_error"):
             st.error(st.session_state.pop("tiktok_sign_in_error"))
         job_id = st.session_state.get("tiktok_sign_in_job")
