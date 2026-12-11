@@ -181,6 +181,8 @@ SenseMaker/
     ├── scraper.py             # Playwright web scraper
     ├── reddit.py              # r/cambodia collection through Reddit's Data API
     ├── x.py                   # X recent-search collector
+    ├── tiktok.py              # TikTok links, page data and browser collection
+    ├── tiktok_remote.py       # Private Browserbase TikTok profiles and sign-in
     ├── google_news.py         # Google News searches and boycott/border-tension keyword scan
     ├── news_risk.py           # Saved news scans and border-tension risk charts
     ├── openai.py              # OpenAI Responses API transport
@@ -469,6 +471,62 @@ Missing credentials, a denied token or exhausted post-read credit produce a conn
 There is no unauthenticated scraping fallback. No X token is included in this repository.
 See [X API recent search](https://docs.x.com/x-api/posts/search/quickstart/recent-search)
 and [X developer access and credentials](https://docs.x.com/x-api/getting-started/getting-access).
+
+## TikTok collection: videos and comments
+
+1. Open **Scrape Data → TikTok** to open the focused collection window. **Step 1 · Choose videos** takes
+   **Search terms** (one TikTok video search per line) and **TikTok links**: video, account (`/@name`),
+   hashtag (`/tag/…`) and search links, plus short `vm.tiktok.com` and `tiktok.com/t/…` links. Up to
+   20 sources per run.
+2. Choose **Videos per search, hashtag or account** (1–30, default 10) and **Comments per video**
+   (0–50, default 20). The step shows the most videos, comments and TikTok pages the run can open.
+   Reading comments opens each video's own page; set comments to 0 for captions and counts only.
+3. **Step 2 · Collect videos** starts a background collection. You can close the window or switch
+   workspaces; **Cancel collection** keeps the videos already read. Videos save automatically under a
+   `TikTok · <time>` dataset name and appear under the **TikTok** source in Sentiment Analysis.
+
+Each video becomes one record: its caption as `raw_text`, a comment sample as `comments` (analyzed with
+the caption, like Facebook comments), and TikTok's exact view, like, comment and share totals, which
+also feed velocity checks and client reports. A video without a caption is analyzed through its
+comments. Creator and commenter names, profiles and pictures are not stored; the video link still names
+its account because TikTok has no link without it. Recollecting a video with new comments resets its
+analysis to pending.
+
+TikTok has no open API for this, so collection drives Chrome and reads the data TikTok's own page loads:
+the JSON embedded in each page and the JSON responses of its search, feed and comment requests.
+Rendered comment text is only a fallback. Video downloads are blocked in the browser to save proxy
+data. Each source has a 4-minute budget; a slow source keeps its finished videos.
+
+**Browserbase.** With `BROWSERBASE_API_KEY` set, each approved Google account gets its own persistent
+Browserbase profile for TikTok, separate from its Facebook profile, recorded in
+`sensemaker_tiktok_profiles/{owner_hash}` (profile ID and sign-in status only). Sessions record no video
+or logs, turn on Browserbase's captcha solving, and use Browserbase's residential proxy by default.
+Without the key, local runs use this computer's Chromium (tick **Show the browser window** to watch it
+and finish a puzzle by hand); the hosted app requires Browserbase for TikTok.
+
+**Optional TikTok sign-in.** TikTok shows more search results and comments to signed-in visitors.
+**Sign in to TikTok** in step 1 opens a live Browserbase window; sign in, then click **Save TikTok
+sign-in**. The same window is how to finish a verification puzzle by hand: complete it and click
+**Close window**. The profile keeps what you finished either way. **Remove TikTok sign-in** deletes the
+profile at Browserbase. Use a dedicated TikTok account: TikTok can restrict accounts it treats as automated.
+
+**Limits.** TikTok blocks automated browsers more aggressively than Facebook. A verification puzzle
+Browserbase does not solve within 45 seconds, or a sign-in wall, ends that source with a notice naming
+the fix; the other sources still run. TikTok's terms do not permit automated collection, so review
+that risk before relying on this collector. TikTok's own APIs are limited to approved researchers
+(Research API) or ads (Commercial Content API). Page data formats can change without notice; the
+browser tests in `tests/test_tiktok_browser.py` pin the formats this collector reads.
+
+```env
+BROWSERBASE_API_KEY=...
+# on (default) | off | a two-letter country code for the proxy's location, such as TH or KH
+TIKTOK_PROXY=on
+# Optional: Browserbase's Verified browser, on plans that include it
+TIKTOK_VERIFIED_BROWSER=false
+```
+
+Proxy traffic is billed by Browserbase per GB and appears in the usage bar. If your plan has no
+proxies, a collection reports it; set `TIKTOK_PROXY=off` to collect without one.
 
 ## Google News monitoring: OYOSHI, border tension and boycotts
 
@@ -817,7 +875,7 @@ The dashboard has **four pages**, accessible from the left toolbar:
   post wrappers and short posts. Messenger/chat panels,
   navigation, sidebars, author/action labels and link-only items are excluded; unreadable posts produce
   a collection notice instead of a whole-page text fallback. Velocity comment collection uses the same chat exclusions.
-- Online news, X and Custom website automatically save collected records. Facebook and Reddit use
+- Online news, X, TikTok and Custom website automatically save collected records. Facebook and Reddit use
   **Save data to cloud**. All collectors use automatic source-and-time names; custom titles are available
   only in **Clean & manage data → Rename dataset**.
 - Failed automatic saves retain collected data and show **Retry saving collected records**. New collection is

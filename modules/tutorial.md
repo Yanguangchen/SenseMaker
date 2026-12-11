@@ -22,7 +22,7 @@ Run your first end-to-end analysis with a public website article—no social med
 
 | Workspace | Primary purpose | Storage scope |
 | --- | --- | --- |
-| **Scrape Data** | Collect posts, comments, headlines, and web pages from **Facebook**, **Oyoshi on Facebook**, **X**, **Online news**, **Custom website**, or **Reddit**; manage **Saved Facebook links**. | Shared datasets · Private link libraries |
+| **Scrape Data** | Collect posts, comments, headlines, and web pages from **Facebook**, **Oyoshi on Facebook**, **X**, **TikTok**, **Online news**, **Custom website**, or **Reddit**; manage **Saved Facebook links**. | Shared datasets · Private link libraries |
 | **Clean & manage data** | Browse dataset cards, filter records by source or status, and review/delete single records, page batches, or entire datasets. | Shared across approved users |
 | **Sentiment Analysis** | Configure AI provider (**Gemini** or **ChatGPT**), curate included records, run analysis, inspect literal quote evidence, and export HTML/PDF/CSV reports. | Shared across approved users |
 | **Velocity Tracking** | Create and rename up to 10 tracking notepads, add up to 10 Facebook post permalinks per card, and log view counts with run dates, times, and percentage changes. | Shared viewing; creator runs and edits |
@@ -41,7 +41,7 @@ Run your first end-to-end analysis with a public website article—no social med
 
 ## Scrape Data: Facebook & Oyoshi
 
-Open **Scrape Data** to switch between the **Collect data** tab and the **Saved Facebook links** tab. Under **Collect data**, choose from five main source cards—**Facebook**, **Oyoshi on Facebook**, **X**, **Online news**, and **Custom website**—or expand **Other sources** for **Reddit**. Click **← All sources** at any time to return to the card grid without losing your current settings or collected records.
+Open **Scrape Data** to switch between the **Collect data** tab and the **Saved Facebook links** tab. Under **Collect data**, choose from six main source cards—**Facebook**, **Oyoshi on Facebook**, **X**, **TikTok**, **Online news**, and **Custom website**—or expand **Other sources** for **Reddit**. Click **← All sources** at any time to return to the card grid without losing your current settings or collected records.
 
 ### Source comparison
 
@@ -50,6 +50,7 @@ Open **Scrape Data** to switch between the **Collect data** tab and the **Saved 
 | **Facebook** | Visible posts and comments from selected Facebook group, page, or post URLs (1–50 scrolls). | Focused step modal · Authenticated browser | Manual (**Save data to cloud**) |
 | **Oyoshi on Facebook** | Direct Facebook search results for `oyoshi` (or a custom search URL) with a strict 2–5 scroll limit. | Focused step modal · Authenticated browser | Manual (**Save data to cloud**) |
 | **X** | Recent public posts (~last 7 days, excluding reposts) and optional reply samples across watch queries. | 2-step focused modal · Official X API | Automatic |
+| **TikTok** | Video captions, public view/like/comment/share counts and comment samples from searches, hashtags, accounts and video links. | 2-step focused modal · Browser (Browserbase when configured) | Automatic |
 | **Online news** | Google News headlines and snippets across enabled watch categories and editions, plus a risk scan. | Inline workspace · Google News RSS | Automatic |
 | **Custom website** | Main article/body text extracted from up to 100 public HTTP/HTTPS web pages per run. | 2-step focused modal · Direct HTTP | Automatic; rename in **Clean & manage data** |
 | **Reddit** | Newest posts and sampled comments from `r/cambodia` feeds or threads. | Inline workspace · Official Reddit API | Manual (**Save data to cloud**) |
@@ -92,9 +93,9 @@ Open the **Saved Facebook links** tab in **Scrape Data** (or expand **Inspect al
 - **Delete links:** Tick **Delete** beside unwanted URLs and click **Delete … selected link(s)**. Removed links are cleared from both your saved library and any pending scrape selection, while previously collected posts and AI analyses remain intact.
 - **Sync & export:** Click **Refresh saved Facebook links** to load updates from other devices, or **Download all saved Facebook links** to export a plain-text `saved-facebook-links.txt` backup.
 
-## Scrape Data: X, News, Websites & Reddit
+## Scrape Data: X, TikTok, News, Websites & Reddit
 
-**X**, **Online news**, and **Custom website** automatically save collected records to the shared cloud library as soon as collection completes.
+**X**, **TikTok**, **Online news**, and **Custom website** automatically save collected records to the shared cloud library as soon as collection completes.
 
 > **Safeguard:** If a cloud write fails, your collected records remain cached in the current browser session and new collection is paused—keep the page open and click **Retry saving collected records** to save the cached batch without scraping again or using extra API quota.
 
@@ -107,6 +108,22 @@ Click **Open X →** or **Start X collection** (or **Resume X collection** to co
    - Set **Posts per search** (`10`–`100`, step `10`) and **Replies per post** (`0`–`10`, default `0`).
    - Review the live upper-bound read estimate and cost (`$0.005` per post read; enabling replies requests at least 10 results per reply page). Click **Continue to collect**.
 2. **2. Collect posts:** Review the read estimate, then click **Collect posts** (or **Back to options**). Posts and sampled replies from approximately the last 7 days save automatically under a name generated from the source and collection time.
+
+### TikTok (videos & comments)
+
+Click **Open TikTok →** or **Start collecting TikTok videos** to open the 2-step guided modal:
+
+1. **Step 1 · Choose videos:**
+   - Enter **Search terms** (one TikTok video search per line) and/or **TikTok links**: video, account (`/@name`), hashtag (`/tag/…`), search, or short `vm.tiktok.com` links. Up to **20** sources per run.
+   - Set **Videos per search, hashtag or account** (`1`–`30`, default `10`) and **Comments per video** (`0`–`50`, default `20`). The caption below shows the most videos, comments and TikTok pages the run can open. Set comments to `0` for a faster, cheaper captions-and-counts run.
+   - **TikTok sign-in (optional)** *(hosted, with Browserbase)*: click **Sign in to TikTok**, sign in inside the live window, then click **Save TikTok sign-in**. Signed-in profiles see more search results and comments. Use a dedicated TikTok account. Click **Remove TikTok sign-in** to delete your private TikTok profile. Click **Next →**.
+2. **Step 2 · Collect videos:**
+   - Click **Collect TikTok videos**. Collection runs in the background with live progress; you can close the window, switch workspaces, or click **Cancel collection** and keep the videos already read. Videos save automatically under a `TikTok · <time>` name.
+   - Review **Videos collected**, the table of captions and counts (click a link to open the video), and any notices.
+
+**If TikTok shows a puzzle or asks to sign in:** the notice names the source. Open step 1, click **Sign in to TikTok** (or **Open TikTok window**), finish the puzzle or sign in, then click **Save TikTok sign-in** or **Close window**—your private profile keeps what you finished—and collect again.
+
+> **Privacy:** Captions, public counts and comment text are kept. Creator and commenter names, profiles and pictures are not stored. Video downloads are blocked to save proxy data.
 
 ### Online news (Google News & border-tension scan)
 
@@ -354,8 +371,9 @@ only offers an invoice after its number has been saved successfully.
 | Data item | Scope | Where & how it is stored |
 | --- | --- | --- |
 | **Facebook login session** | Private to your account | Encrypted/stored per account in Firestore (hosted) or local `storage_state.json` (local dev). |
+| **TikTok sign-in & browser profile** | Private to your account | Kept in your own Browserbase profile; Firestore stores only its ID and sign-in status. Remove it with **Remove TikTok sign-in**. |
 | **Saved Facebook links & Website URL presets** | Private to your account | Saved in **Your links** / **URL presets**; manage or export in **Saved Facebook links**. |
-| **Collected records, datasets & `Include` toggles** | Shared across approved users | Auto-saved (**X**, **Online news**, **Custom website**) or saved via **Save data to cloud** (**Facebook**, **Reddit**); curated in **Sentiment Analysis** and **Clean & manage data**. |
+| **Collected records, datasets & `Include` toggles** | Shared across approved users | Auto-saved (**X**, **TikTok**, **Online news**, **Custom website**) or saved via **Save data to cloud** (**Facebook**, **Reddit**); curated in **Sentiment Analysis** and **Clean & manage data**. |
 | **AI sentiment analyses & timelines** | Shared across approved users | Saved with each record and in shared run/scan history collections (`_analysis_runs`, `_news_scans`). |
 | **Velocity Tracking cards & check history** | Shared viewing across approved users; creator runs and edits | Saved automatically when creating cards, adding posts, or clicking **Run** in **Velocity Tracking**. Existing cards are shared without moving or deleting their history; Facebook login sessions stay private. |
 | **GenCite saved analyses & published marks** | Private to your account | Saved via **Save analysis** and **Mark as published** in **GenCite**. |
@@ -367,6 +385,8 @@ only offers an invoice after its number has been saved successfully.
 | --- | --- |
 | **Access denied at Google sign-in** | Sign in with a verified Google account listed in `FAQ_EDITOR_EMAILS`. |
 | **Facebook status is `Saved` or collection stops** | Open **Scrape Data → Facebook**, click **Check Facebook connection**, or click **Log in to Facebook** → **Save Facebook login** to refresh your session. |
+| **TikTok notice: verification puzzle or sign-in** | Open **Scrape Data → TikTok**, click **Sign in to TikTok** (or **Open TikTok window**), finish the puzzle or sign in, click **Save TikTok sign-in** or **Close window**, then collect again with fewer videos. |
+| **TikTok collection says Browserbase could not start with a proxy** | Your Browserbase plan may not include proxies. Ask the administrator to upgrade or set `TIKTOK_PROXY=off`. |
 | **Oyoshi search URL rejected** | Use a valid Facebook search URL starting with `/search/…` that includes a non-empty `q=` query parameter, or restore the default Oyoshi URL. |
 | **BrowserBase usage tooltip shows `Refresh unavailable`** | The last successful reading is kept on screen; wait for the next automatic refresh or verify `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`. |
 | **Cloud saving failed after collection** | Keep the browser tab open and click **Retry saving collected records**—cached results save without re-scraping. |
@@ -386,6 +406,7 @@ Configure environment variables in your hosting environment (e.g., Railway Varia
 | **Firestore database** | `FIREBASE_PROJECT_ID`, `FIREBASE_COLLECTION` (default `raw_posts`), `FIREBASE_CREDENTIALS` |
 | **AI providers & watch terms** | `AI_PROVIDER` (`gemini` or `openai`), `GEMINI_KEY` (or `GEMINI_API_KEY`), optional `GEMINI_MODEL` (default `auto`); `OPENAI_API_KEY`, optional `OPENAI_MODEL` (default `gpt-5.4-mini`); optional `THAILAND_WATCH_TERMS` |
 | **Hosted Facebook & usage bar** | `BROWSERBASE_API_KEY`, optional `BROWSERBASE_PROJECT_ID`, `BROWSERBASE_PLAN` (`free`, `developer`, `startup`; default `developer`), or `BROWSERBASE_BROWSER_HOURS_LIMIT` |
+| **TikTok collector** | `BROWSERBASE_API_KEY` (required when hosted), optional `TIKTOK_PROXY` (`on` default, `off`, or a country code such as `TH`), optional `TIKTOK_VERIFIED_BROWSER` |
 | **Reddit & X collectors** | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT`, optional `REDDIT_REFRESH_TOKEN`; `X_BEARER_TOKEN` |
 | **PDF report rendering** | Playwright Chromium on the server (`python -m playwright install chromium`) |
 | **Server & CLI entrypoints** | Run `python hosted.py` (or `streamlit run dashboard.py`) for the web dashboard; run `python main.py` with `TARGET_GROUP_URL` set for CLI batch scraping and pending-post processing. |

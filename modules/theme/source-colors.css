@@ -8,6 +8,11 @@
 [class*="st-key-sm_dataset_card_x_"],
 [data-sm-source="x"] { --sm-source-color: #111; --sm-source-ink: #fff; }
 
+/* TikTok's accent red; dark text keeps 5.1:1 contrast where white would not. */
+.st-key-sm_source_card_tiktok,
+[class*="st-key-sm_dataset_card_tiktok_"],
+[data-sm-source="tiktok"] { --sm-source-color: #fe2c55; --sm-source-ink: #111; }
+
 .st-key-sm_source_card_news,
 [class*="st-key-sm_dataset_card_news_"],
 [data-sm-source="news"] { --sm-source-color: #0f766e; --sm-source-ink: #fff; }

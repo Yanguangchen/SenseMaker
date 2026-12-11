@@ -19,6 +19,7 @@ ACTIVE_STATUSES = {"running", "cancelling"}
 class CollectionJob:
     id: str
     urls: tuple[str, ...]
+    kind: str = "facebook"
     status: str = "running"
     completed: int = 0
     results: list[dict[str, Any]] = field(default_factory=list)
@@ -40,11 +41,12 @@ def collection_job(email: str, job_id: str) -> CollectionJob | None:
         return _jobs.get((library_owner_id(email), job_id))
 
 
-def active_collection(email: str) -> CollectionJob | None:
+def active_collection(email: str, kind: str = "facebook") -> CollectionJob | None:
+    """The owner's running job of one kind: Facebook and TikTok use separate browser profiles."""
     owner = library_owner_id(email)
     with _lock:
         return next((job for (account, _), job in _jobs.items()
-                     if account == owner and job.status in ACTIVE_STATUSES), None)
+                     if account == owner and job.kind == kind and job.status in ACTIVE_STATUSES), None)
 
 
 def cancel_collection(email: str, job_id: str) -> None:
@@ -63,15 +65,16 @@ def cancel_collection(email: str, job_id: str) -> None:
                 pass  # The worker has already completed and closed its loop.
 
 
-def start_collection(email: str, urls: list[str], run: Callable[..., Awaitable[list[dict[str, Any]]]]) -> str:
+def start_collection(email: str, urls: list[str], run: Callable[..., Awaitable[list[dict[str, Any]]]],
+                     kind: str = "facebook") -> str:
     owner = library_owner_id(email)
     with _lock:
         for key, job in list(_jobs.items()):
             if job.finished_at and time.time() - job.finished_at > 600:
                 _jobs.pop(key)
-            elif key[0] == owner and job.status in ACTIVE_STATUSES:
+            elif key[0] == owner and job.kind == kind and job.status in ACTIVE_STATUSES:
                 return job.id
-        job = CollectionJob(uuid4().hex, tuple(urls))
+        job = CollectionJob(uuid4().hex, tuple(urls), kind)
         _jobs[(owner, job.id)] = job
 
     def progress(done: int, total: int, url: str) -> None:
@@ -108,5 +111,5 @@ def start_collection(email: str, urls: list[str], run: Callable[..., Awaitable[l
                 job.finished_at = time.time()
                 job.status = status
 
-    threading.Thread(target=worker, name="facebook-collection", daemon=True).start()
+    threading.Thread(target=worker, name=f"{kind}-collection", daemon=True).start()
     return job.id

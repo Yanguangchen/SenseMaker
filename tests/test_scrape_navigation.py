@@ -27,13 +27,14 @@ class ScrapeNavigationTests(unittest.TestCase):
         ).run()
         self.assertFalse(self.app.exception)
 
-    def test_five_main_cards_and_reddit_under_other_sources_do_not_start_collection(self):
+    def test_six_main_cards_and_reddit_under_other_sources_do_not_start_collection(self):
         self.assertEqual([tab.label for tab in self.app.tabs], ["Collect data", "Saved Facebook links"])
         self.assertNotIn("scrape_inspect_facebook_links", [button.key for button in self.app.button])
         self.assertIsNone(self.app.session_state["scrape_source"])
         self.assertEqual([button.label for button in self.app.button
                           if button.key.startswith("scrape_open_") and button.key != "scrape_open_reddit"],
-                         ["Open Facebook →", "Open Oyoshi on Facebook →", "Open X →", "Open Online news →", "Open Custom website →"])
+                         ["Open Facebook →", "Open Oyoshi on Facebook →", "Open X →", "Open TikTok →", "Open Online news →",
+                          "Open Custom website →"])
         other_sources = next(expander for expander in self.app.expander if expander.label == "Other sources")
         self.assertEqual([button.label for button in other_sources.button], ["Open Reddit"])
         self.assertNotIn(FACEBOOK_USAGE_WARNING, [warning.value for warning in self.app.warning])

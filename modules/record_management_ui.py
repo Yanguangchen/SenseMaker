@@ -33,6 +33,8 @@ def source_label(row: dict) -> str:
         return "Reddit"
     if kind in {"x_post", "x_reply"}:
         return "X"
+    if kind.startswith("tiktok_"):
+        return "TikTok"
     return platform_label(row)
 
 
