@@ -116,12 +116,12 @@ Click **Open TikTok →** or **Start collecting TikTok videos** to open the 2-st
 1. **Step 1 · Choose videos:**
    - Enter **Search terms** (one TikTok video search per line) and/or **TikTok links**: video, account (`/@name`), hashtag (`/tag/…`), search, or short `vm.tiktok.com` links. Up to **20** sources per run.
    - Set **Videos per search, hashtag or account** (`1`–`30`, default `10`) and **Comments per video** (`0`–`50`, default `20`). The caption below shows the most videos, comments and TikTok pages the run can open. Set comments to `0` for a faster, cheaper captions-and-counts run.
-   - **TikTok sign-in (optional)** *(hosted, with Browserbase)*: click **Sign in to TikTok**, sign in inside the live window, then click **Save TikTok sign-in**. Signed-in profiles see more search results and comments. Use a dedicated TikTok account. Click **Remove TikTok sign-in** to delete your private TikTok profile. Click **Next →**.
+   - **TikTok sign-in (optional)** *(hosted, with Browserbase)*: click **Sign in to TikTok** and sign in inside the live window. It saves and closes by itself once TikTok confirms your sign-in, and stays open for up to ten minutes. Signed-in profiles see more search results and comments. Use a dedicated TikTok account. Click **Remove TikTok sign-in** to delete your private TikTok profile. Click **Next →**.
 2. **Step 2 · Collect videos:**
    - Click **Collect TikTok videos**. Collection runs in the background with live progress; you can close the window, switch workspaces, or click **Cancel collection** and keep the videos already read. Videos save automatically under a `TikTok · <time>` name.
    - Review **Videos collected**, the table of captions and counts (click a link to open the video), and any notices.
 
-**If TikTok shows a puzzle or asks to sign in:** the notice names the source. Open step 1, click **Sign in to TikTok** (or **Open TikTok window**), finish the puzzle or sign in, then click **Save TikTok sign-in** or **Close window**—your private profile keeps what you finished—and collect again.
+**If TikTok shows a puzzle or asks to sign in:** the notice names the source. Open step 1, click **Sign in to TikTok** (or **Open TikTok window**), then either sign in (the window saves a sign-in by itself) or finish the puzzle and click **Close window**. Your private profile keeps what you finished. Then collect again.
 
 > **Privacy:** Captions, public counts and comment text are kept. Creator and commenter names, profiles and pictures are not stored. Video downloads are blocked to save proxy data.
 
@@ -385,7 +385,7 @@ only offers an invoice after its number has been saved successfully.
 | --- | --- |
 | **Access denied at Google sign-in** | Sign in with a verified Google account listed in `FAQ_EDITOR_EMAILS`. |
 | **Facebook status is `Saved` or collection stops** | Open **Scrape Data → Facebook**, click **Check Facebook connection**, or click **Log in to Facebook** → **Save Facebook login** to refresh your session. |
-| **TikTok notice: verification puzzle or sign-in** | Open **Scrape Data → TikTok**, click **Sign in to TikTok** (or **Open TikTok window**), finish the puzzle or sign in, click **Save TikTok sign-in** or **Close window**, then collect again with fewer videos. |
+| **TikTok notice: verification puzzle or sign-in** | Open **Scrape Data → TikTok**, click **Sign in to TikTok** (or **Open TikTok window**), sign in (it saves by itself) or finish the puzzle and click **Close window**, then collect again with fewer videos. |
 | **TikTok collection says Browserbase could not start with a proxy** | Your Browserbase plan may not include proxies. Ask the administrator to upgrade or set `TIKTOK_PROXY=off`. |
 | **Oyoshi search URL rejected** | Use a valid Facebook search URL starting with `/search/…` that includes a non-empty `q=` query parameter, or restore the default Oyoshi URL. |
 | **BrowserBase usage tooltip shows `Refresh unavailable`** | The last successful reading is kept on screen; wait for the next automatic refresh or verify `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`. |

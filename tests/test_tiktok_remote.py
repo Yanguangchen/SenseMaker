@@ -198,18 +198,56 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         patch("playwright.async_api.async_playwright", return_value=sdk).start()
         return remote.SignInJob()
 
-    async def test_sign_in_waits_for_tiktok_session_cookie_before_saving(self):
-        cookies = [[], [{"name": "sessionid", "value": "abc"}]]
-        job = self.start_sign_in(lambda urls: cookies.pop(0))
-        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+    def signed_in_when(self, flag):
+        """TikTok's cookies: a session cookie only while flag (a one-item list) is true."""
+        return lambda urls: [{"name": "sessionid", "value": "abc"}] if flag[0] else []
+
+    async def wait_for_window(self, job):
         while job.status != "waiting":
             await asyncio.sleep(0)
+
+    async def test_new_sign_in_saves_and_closes_the_window_by_itself(self):
+        patch.object(remote, "CHECK_SECONDS", 0).start()
+        signed_in = [False]
+        job = self.start_sign_in(self.signed_in_when(signed_in))
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
         self.assertTrue(job.live_url.startswith("https://www.browserbase.com/"))
+        self.assertGreater(job.closes_at, time.time() + remote.SIGN_IN_SECONDS - 60)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertFalse(task.done())  # Still signed out: the window stays open.
+        signed_in[0] = True
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(job.signed_in)
+        self.assertFalse(job.timed_out)
+        self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+
+    async def test_save_button_says_when_tiktok_has_not_confirmed_sign_in(self):
+        patch.object(remote, "CHECK_SECONDS", 10_000).start()
+        signed_in = [False]
+        job = self.start_sign_in(self.signed_in_when(signed_in))
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
         job.finish.set()
         while job.finish.is_set() or job.status == "checking":
             await asyncio.sleep(0)
         self.assertIn("has not confirmed sign-in", job.notice)
+        signed_in[0] = True
         job.finish.set()
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(job.signed_in)
+        self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+
+    async def test_signed_in_profile_stays_open_to_finish_a_puzzle(self):
+        patch.object(remote, "CHECK_SECONDS", 0).start()
+        job = self.start_sign_in(self.signed_in_when([True]))
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        job.cancel.set()
         await asyncio.wait_for(task, 2)
         self.assertTrue(job.signed_in)
         self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
@@ -217,12 +255,23 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_closing_the_window_keeps_the_profile_without_an_error(self):
         job = self.start_sign_in(lambda urls: [])
         task = asyncio.create_task(remote._sign_in("editor@example.com", job))
-        while job.status != "waiting":
-            await asyncio.sleep(0)
+        await self.wait_for_window(job)
         job.cancel.set()
         await asyncio.wait_for(task, 2)
         self.assertFalse(job.signed_in)
+        self.assertFalse(job.timed_out)
         self.assertEqual(self.release.call_args.args[2], {"signed_in": False})
+
+    async def test_running_out_of_time_keeps_the_profile_and_any_sign_in(self):
+        patch.object(remote, "SIGN_IN_SECONDS", 0).start()
+        for signed_in in (False, True):
+            with self.subTest(signed_in=signed_in):
+                job = self.start_sign_in(self.signed_in_when([signed_in]))
+                await asyncio.wait_for(remote._sign_in("editor@example.com", job), 2)  # No error.
+                self.assertTrue(job.timed_out)
+                self.assertEqual(job.signed_in, signed_in)
+                self.assertEqual(job.status, "saving")
+                self.assertEqual(self.release.call_args.args[2], {"signed_in": signed_in})
 
 
 class SignInJobTests(unittest.TestCase):

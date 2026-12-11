@@ -32,7 +32,10 @@ from modules.saved_links import library_owner_id
 from modules.tiktok import TikTokError, tiktok_signed_in
 
 PROFILE_COLLECTION = "sensemaker_tiktok_profiles"
-SIGN_IN_SECONDS = 240
+SIGN_IN_SECONDS = 600
+SIGN_IN_MINUTES = SIGN_IN_SECONDS // 60
+CHECK_SECONDS = 2  # How often the window looks for a finished TikTok sign-in.
+SETTLE_SECONDS = 2  # Wait for sign-in redirects to finish before saving.
 CLOSE_SECONDS = 10
 _OFF = {"off", "false", "0", "no", "none"}
 _ON = {"", "on", "true", "1", "yes", "auto"}
@@ -249,6 +252,8 @@ class SignInJob:
     error: str = ""
     notice: str = ""
     signed_in: bool = False
+    timed_out: bool = False
+    closes_at: float = 0  # Wall-clock time the window closes by itself.
     finish: threading.Event = field(default_factory=threading.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
     finished_at: float = 0
@@ -264,6 +269,14 @@ def forget_sign_in_job(email: str, job_id: str) -> None:
         _jobs.pop((library_owner_id(email), job_id), None)
 
 
+async def _confirmed_sign_in(context: Any) -> bool:
+    """TikTok's session cookie, still there a moment later so a sign-in redirect has finished."""
+    if not await tiktok_signed_in(context):
+        return False
+    await asyncio.sleep(SETTLE_SECONDS)
+    return await tiktok_signed_in(context)
+
+
 async def _sign_in(email: str, job: SignInJob) -> None:
     from playwright.async_api import Error as BrowserError, async_playwright
 
@@ -276,32 +289,42 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                 await page.goto("https://www.tiktok.com/login", wait_until="domcontentloaded", timeout=30_000)
             except BrowserError:
                 pass  # The person can finish a slow page load in the live window.
+            # A profile that is already signed in opened the window for a puzzle or another account,
+            # so only a new sign-in saves and closes the window by itself.
+            watch = not await tiktok_signed_in(context)
             job.status = "waiting"
+            job.closes_at = time.time() + SIGN_IN_SECONDS
             deadline = time.monotonic() + SIGN_IN_SECONDS
+            next_check = time.monotonic() + CHECK_SECONDS
             while time.monotonic() < deadline:
                 if job.cancel.is_set():
-                    # Closing is not a failure: the profile keeps any puzzle or sign-in finished so far.
-                    outcome["signed_in"] = await tiktok_signed_in(context)
-                    job.signed_in = outcome["signed_in"]
-                    job.status = "saving"
-                    job.live_url = ""
-                    return
+                    break  # Closing is not a failure: the profile keeps any puzzle or sign-in finished so far.
                 if not context.browser.is_connected():
                     raise TikTokError("The TikTok sign-in window disconnected. Open it again to continue.")
-                if job.finish.is_set():
-                    job.finish.clear()
-                    job.status = "checking"
-                    job.notice = ""
-                    if await tiktok_signed_in(context):
+                asked = job.finish.is_set()
+                if asked or (watch and time.monotonic() >= next_check):
+                    if asked:
+                        job.status = "checking"
+                        job.notice = ""
+                    if await _confirmed_sign_in(context):
+                        job.finish.clear()
                         outcome["signed_in"] = job.signed_in = True
                         job.status = "saving"
                         job.live_url = ""
                         return
-                    job.notice = ("TikTok has not confirmed sign-in yet. Finish signing in or any puzzle in "
-                                  "the window, then click Save TikTok sign-in again.")
-                    job.status = "waiting"
+                    if asked:
+                        job.finish.clear()
+                        job.notice = ("TikTok has not confirmed sign-in yet. Finish signing in or any puzzle in "
+                                      "the window, then click Save TikTok sign-in again.")
+                        job.status = "waiting"
+                    next_check = time.monotonic() + CHECK_SECONDS
                 await asyncio.sleep(0.5)
-            raise TikTokError("The TikTok sign-in window closed after four minutes. Open it again to continue.")
+            else:
+                job.timed_out = True
+            # Closed or out of time: keep whatever was finished and record whether TikTok is signed in.
+            outcome["signed_in"] = job.signed_in = await tiktok_signed_in(context)
+            job.status = "saving"
+            job.live_url = ""
 
 
 def start_sign_in(email: str) -> str:
