@@ -69,9 +69,12 @@ def _int(value: Any) -> int | None:
 def snapshot(post: dict[str, Any], at: str) -> dict[str, Any]:
     check: dict[str, Any] = {"at": at, "collected_comments": _int(post.get("comment_count")) or 0}
     check.update(engagement_from_text(post.get("raw_text", "")))
-    reported = _int(post.get("reported_comment_count"))
-    if reported is not None:
-        check["comments"] = reported
+    # API-backed collectors (Reddit, X, TikTok) report exact totals beside the text.
+    for key, field in (("comments", "reported_comment_count"), ("views", "reported_view_count"),
+                       ("shares", "reported_share_count"), ("reactions", "reported_reaction_count")):
+        reported = _int(post.get(field))
+        if reported is not None:
+            check[key] = reported
     return check
 
 

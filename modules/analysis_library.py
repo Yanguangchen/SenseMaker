@@ -8,8 +8,11 @@ from urllib.parse import urlsplit
 
 SOURCE_LABELS = {
     "source:facebook": "Facebook", "source:reddit": "Reddit", "source:news": "Online news",
-    "source:x": "X", "source:website": "Custom website", "source:other": "Other saved sources",
+    "source:x": "X", "source:tiktok": "TikTok", "source:website": "Custom website",
+    "source:other": "Other saved sources",
 }
+_HOST_SOURCES = {"facebook.com": "source:facebook", "reddit.com": "source:reddit", "x.com": "source:x",
+                 "tiktok.com": "source:tiktok"}
 
 
 def record_source(post: dict[str, Any]) -> str:
@@ -23,12 +26,14 @@ def record_source(post: dict[str, Any]) -> str:
         return "source:reddit"
     if kind in {"x_post", "x_reply"} or platform in {"x", "twitter"}:
         return "source:x"
+    if kind.startswith("tiktok_") or platform == "tiktok":
+        return "source:tiktok"
     if platform == "facebook":
         return "source:facebook"
     for url in (post.get("target_url", ""), post.get("url", "")):
         host = source_key(url).split("/", 1)[0]
-        if host in {"facebook.com", "reddit.com", "x.com"}:
-            return {"facebook.com": "source:facebook", "reddit.com": "source:reddit", "x.com": "source:x"}[host]
+        if host in _HOST_SOURCES:
+            return _HOST_SOURCES[host]
     return "source:other"
 
 
@@ -93,6 +98,8 @@ def source_key(url: str) -> str:
             host = "reddit.com"
         elif host in {"x.com", "twitter.com"} or host.endswith(".x.com") or host.endswith(".twitter.com"):
             host = "x.com"
+        elif host == "tiktok.com" or host.endswith(".tiktok.com"):
+            host = "tiktok.com"
         path = parts.path.rstrip("/")
         # Reddit collection currently covers the r/cambodia feed and its threads.
         if host == "reddit.com" and path.lower().startswith("/r/cambodia"):

@@ -1,0 +1,220 @@
+"""The TikTok collector reads TikTok's page data in a real browser, using fake TikTok pages.
+
+Every request is answered by a local route, so nothing reaches TikTok. The pages
+mimic TikTok's embedded JSON, its paged search and comment requests, a short-link
+redirect, a verification puzzle and a sign-in wall.
+"""
+
+import json
+import unittest
+from contextlib import asynccontextmanager
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from modules import tiktok
+from modules.signals import NON_CONTENT_TYPES
+
+VIDEO_FILE = "https://v16-webapp-prime.tiktok.com/video/tos/alisg/clip.mp4"
+
+
+def item(ident, handle, desc, comments=7):
+    return {
+        "id": ident, "desc": desc, "createTime": 1765000000, "textLanguage": "th",
+        "author": {"uniqueId": handle, "nickname": "Creator Private Name", "avatarThumb": "https://p16.example/a.jpg"},
+        "stats": {"playCount": 1000, "diggCount": 12, "commentCount": comments, "shareCount": 3},
+        "statsV2": {"playCount": "1234567", "diggCount": "890", "commentCount": str(comments), "shareCount": "45"},
+        "music": {"id": "7000000000000000000", "title": "Original sound"},
+    }
+
+
+VIDEOS = {
+    "7300000000000000001": item("7300000000000000001", "thai.news", "Border update #cambodia"),
+    **{f"73000000000000001{n}": item(f"73000000000000001{n}", "oyoshi.fan", f"Oyoshi review {n}") for n in range(6)},
+    "7300000000000000002": item("7300000000000000002", "quiet", "", comments=0),
+}
+COMMENTS = {ident: [f"{ident[-2:]} comment {n}" for n in range(7)] for ident in VIDEOS}
+
+
+def video_page(ident):
+    state = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": VIDEOS[ident]}}}}
+    return f"""<html><body>
+<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{json.dumps(state)}</script>
+<video src="{VIDEO_FILE}" autoplay muted></video>
+<div id="comments" style="height:240px;overflow:auto"></div>
+<script>
+const box = document.getElementById("comments");
+let cursor = 0, loading = false, more = true;
+async function load() {{
+  if (loading || !more) return;
+  loading = true;
+  const reply = await fetch(`/api/comment/list/?aweme_id={ident}&cursor=${{cursor}}&count=3`);
+  const data = await reply.json();
+  for (const comment of data.comments) {{
+    const line = document.createElement("p");
+    line.dataset.e2e = "comment-level-1";
+    line.style.height = "90px";
+    line.textContent = comment.text;
+    box.appendChild(line);
+  }}
+  cursor = data.cursor; more = data.has_more === 1; loading = false;
+}}
+box.addEventListener("scroll", () => {{ if (box.scrollTop + box.clientHeight >= box.scrollHeight - 5) load(); }});
+if ({VIDEOS[ident]["stats"]["commentCount"]} > 0) load();
+</script></body></html>"""
+
+
+SEARCH_PAGE = """<html><body style="margin:0"><div id="grid"></div><script>
+let offset = 0, more = true, loading = false;
+async function load() {
+  if (loading || !more) return;
+  loading = true;
+  const reply = await fetch(`/api/search/item/full/?keyword=oyoshi&offset=${offset}`);
+  const data = await reply.json();
+  for (const entry of data.item_list) {
+    const link = document.createElement("a");
+    link.href = `/@${entry.author.uniqueId}/video/${entry.id}`;
+    link.textContent = entry.desc;
+    link.style.cssText = "display:block;height:700px";
+    document.getElementById("grid").appendChild(link);
+  }
+  offset += data.item_list.length; more = data.has_more; loading = false;
+}
+window.addEventListener("scroll", () => { if (innerHeight + scrollY >= document.body.scrollHeight - 50) load(); });
+load();
+</script></body></html>"""
+
+
+class TikTokSite:
+    """Answers every browser request like a small TikTok, recording what was asked for."""
+
+    def __init__(self):
+        self.requests = []
+        self.search_items = [VIDEOS[f"73000000000000001{n}"] for n in range(6)]
+
+    async def handle(self, route):
+        url = route.request.url
+        self.requests.append(url)
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        segments = [segment for segment in parts.path.split("/") if segment]
+        if parts.hostname == "vm.tiktok.com":
+            # Playwright does not route the target of an HTTP redirect, so redirect in the page.
+            return await route.fulfill(content_type="text/html", body=(
+                "<script>location.replace('https://www.tiktok.com/@thai.news/video/7300000000000000001?_r=1')"
+                "</script>"))
+        if parts.path == "/api/comment/list/":
+            ident, cursor = query["aweme_id"][0], int(query["cursor"][0])
+            page = COMMENTS[ident][cursor:cursor + 3]
+            body = {"status_code": 0, "cursor": cursor + 3, "has_more": int(cursor + 3 < len(COMMENTS[ident])),
+                    "comments": [{"cid": f"{ident}-{cursor + n}", "text": text, "aweme_id": ident, "digg_count": 2,
+                                  "user": {"unique_id": "commenter_handle", "nickname": "Commenter Private Name"}}
+                                 for n, text in enumerate(page)]}
+            return await route.fulfill(json=body)
+        if parts.path == "/api/search/item/full/":
+            offset = int(query["offset"][0])
+            return await route.fulfill(json={"status_code": 0, "has_more": offset + 3 < len(self.search_items),
+                                             "item_list": self.search_items[offset:offset + 3]})
+        if parts.path == "/search/video" and query.get("q") == ["oyoshi"]:
+            return await route.fulfill(content_type="text/html", body=SEARCH_PAGE)
+        if parts.path == "/search/video":
+            return await route.fulfill(content_type="text/html",
+                                       body="<script>location.replace('/login?redirect_url=search')</script>")
+        if parts.path == "/login":
+            return await route.fulfill(content_type="text/html", body="<h1>Log in to TikTok</h1>")
+        if len(segments) == 3 and segments[0] == "@blocked":
+            return await route.fulfill(content_type="text/html", body=(
+                '<div id="captcha-verify-container" style="width:340px;height:300px">Drag the slider</div>'))
+        if len(segments) == 3 and segments[1] == "video" and segments[2] in VIDEOS:
+            return await route.fulfill(content_type="text/html", body=video_page(segments[2]))
+        await route.fulfill(status=404, body="")
+
+    def factory(self):
+        @asynccontextmanager
+        async def open_context(playwright):
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                context = await browser.new_context()
+                await context.route("**/*", self.handle)
+                yield context
+            finally:
+                await browser.close()
+        return open_context
+
+
+class TikTokBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.site = TikTokSite()
+        # Short pauses keep the browser tests fast; the reading steps are unchanged.
+        self.waits = patch("modules.tiktok.PAUSE_SCALE", 0.05)
+        self.waits.start()
+        self.addCleanup(self.waits.stop)
+
+    async def collect(self, sources, **options):
+        progress, partial, activity = [], [], []
+        rows = await tiktok.collect_tiktok(
+            sources, context_factory=self.site.factory(), on_progress=lambda *args: progress.append(args),
+            on_results=lambda rows: partial.append(rows), on_activity=lambda *args: activity.append(args), **options)
+        return rows, progress, partial, activity
+
+    async def test_video_link_keeps_caption_counts_and_paged_comments_without_people_or_video_downloads(self):
+        source = "https://www.tiktok.com/@thai.news/video/7300000000000000001"
+        rows, progress, partial, activity = await self.collect([source], max_comments=5)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["url"], source)
+        self.assertEqual(row["raw_text"], "Border update #cambodia")
+        self.assertEqual(row["comments"], [f"01 comment {n}" for n in range(5)])
+        self.assertEqual((row["comment_count"], row["comment_sample_limit"]), (5, 5))
+        self.assertEqual((row["reported_view_count"], row["reported_reaction_count"], row["reported_comment_count"],
+                          row["reported_share_count"]), (1234567, 890, 7, 45))
+        self.assertEqual((row["source_type"], row["platform"], row["target_url"]), ("tiktok_video", "tiktok", source))
+        self.assertEqual(row["created_at"], "2025-12-06T05:46:40+00:00")
+        stored = json.dumps(rows)
+        for private in ("Creator Private Name", "Commenter Private Name", "commenter_handle", "avatarThumb"):
+            self.assertNotIn(private, stored)
+        self.assertNotIn(VIDEO_FILE, self.site.requests)
+        self.assertEqual(progress, [(1, 1, source)])
+        self.assertEqual(partial[-1], rows)
+        self.assertIn((source, "Source finished", 1), activity)
+
+    async def test_search_scrolls_until_enough_videos_and_opens_each_for_comments(self):
+        source = tiktok.search_url("oyoshi")
+        rows, *_ = await self.collect([source], max_videos=4, max_comments=2)
+        self.assertEqual([row["url"] for row in rows],
+                         [f"https://www.tiktok.com/@oyoshi.fan/video/73000000000000001{n}" for n in range(4)])
+        self.assertTrue(all(len(row["comments"]) == 2 and row["target_url"] == source for row in rows))
+        self.assertEqual(sum("offset=3" in url for url in self.site.requests), 1)  # The second results page loaded.
+
+    async def test_search_without_comments_uses_results_without_opening_videos(self):
+        rows, *_ = await self.collect([tiktok.search_url("oyoshi")], max_videos=3, max_comments=0)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row["comments"] == [] and row["reported_view_count"] == 1234567 for row in rows))
+        self.assertFalse([url for url in self.site.requests if "/video/73" in url])
+
+    async def test_short_link_and_duplicate_sources_keep_one_canonical_record(self):
+        canonical = "https://www.tiktok.com/@thai.news/video/7300000000000000001"
+        rows, *_ = await self.collect(["https://vm.tiktok.com/ZMabc123/", canonical], max_comments=0)
+        self.assertEqual([row["url"] for row in rows], [canonical])
+
+    async def test_puzzle_and_sign_in_wall_are_reported_and_later_sources_still_run(self):
+        puzzle = "https://www.tiktok.com/@blocked/video/7300000000000000099"
+        walled = tiktok.search_url("private topic")
+        good = "https://www.tiktok.com/@thai.news/video/7300000000000000001"
+        with patch("modules.tiktok.VERIFICATION_SECONDS", 1):
+            rows, progress, *_ = await self.collect([puzzle, walled, good], max_comments=0)
+        warnings = [row for row in rows if row["source_type"] in NON_CONTENT_TYPES]
+        self.assertEqual([row["target_url"] for row in warnings], [puzzle, walled])
+        self.assertIn("verification puzzle", warnings[0]["raw_text"])
+        self.assertIn("sign in", warnings[1]["raw_text"])
+        self.assertEqual([row["url"] for row in rows if row not in warnings], [good])
+        self.assertEqual([step[0] for step in progress], [1, 2, 3])
+
+    async def test_video_without_caption_or_comments_is_reported_not_stored(self):
+        source = "https://www.tiktok.com/@quiet/video/7300000000000000002"
+        rows, *_ = await self.collect([source], max_comments=5)
+        self.assertEqual([row["source_type"] for row in rows], ["batch_warning"])
+        self.assertIn("no caption or comments", rows[0]["raw_text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

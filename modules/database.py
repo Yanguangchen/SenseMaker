@@ -24,6 +24,8 @@ from modules.signals import NON_CONTENT_TYPES
 PostData = Dict[str, Any]
 NEWS_FIELDS = ("platform", "created_at", "title", "publisher", "publisher_url", "news_category",
                "news_categories", "news_query", "news_edition", "news_assessment")
+TIKTOK_FIELDS = ("platform", "tiktok_id", "created_at", "lang", "comment_sample_limit", "reported_comment_count",
+                 "reported_view_count", "reported_share_count", "reported_reaction_count")
 
 
 def _now_iso() -> str:
@@ -98,7 +100,8 @@ def upsert_post(db: firestore.Client, post_data: PostData) -> str:
     is_x = source_type in {"x_post", "x_reply"}
     is_website = source_type == "website_page"
     is_news = source_type == "news_article"
-    if existing.exists and not is_reddit and not is_x and not is_website and not is_news:
+    is_tiktok = source_type == "tiktok_video"
+    if existing.exists and not is_reddit and not is_x and not is_website and not is_news and not is_tiktok:
         # Keep text and analysis while refreshing dataset metadata and engagement.
         metadata = {key: post_data[key] for key in ("custom_title", "saved_at") if key in post_data}
         if checks:
@@ -128,7 +131,7 @@ def upsert_post(db: firestore.Client, post_data: PostData) -> str:
         payload["target_url"] = str(post_data.get("target_url", "")).strip()
     if checks:
         payload["checks"] = checks
-    if is_reddit or is_x or is_website or is_news:
+    if is_reddit or is_x or is_website or is_news or is_tiktok:
         fields = ("platform", "x_id", "created_at", "conversation_id", "lang", "x_query", "x_category",
                   "x_categories", "parent_url", "parent_text", "reply_sample_limit", "content_removed",
                   "reported_comment_count") if is_x else (
@@ -138,11 +141,14 @@ def upsert_post(db: firestore.Client, post_data: PostData) -> str:
             fields = ("platform", "title", "publisher", "created_at", "text_truncated")
         elif is_news:
             fields = NEWS_FIELDS
+        elif is_tiktok:
+            fields = TIKTOK_FIELDS
         for key in fields:
             if key in post_data:
                 payload[key] = post_data[key]
+        # A TikTok record's comments are analyzed with its caption, so new comments need a new analysis.
         changed = any(previous.get(k, "") != payload.get(k, "")
-                      for k in ("raw_text", "parent_text", "content_removed"))
+                      for k in ("raw_text", "parent_text", "content_removed") + (("comments",) if is_tiktok else ()))
         if existing.exists and not changed:
             payload["status"] = previous.get("status", "pending")
         elif existing.exists:

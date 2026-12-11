@@ -19,6 +19,8 @@ SOURCE_CARDS = (
      "description": "Open Oyoshi search results directly and collect posts with 2–5 scrolls."},
     {"key": "x", "title": "X", "label": "RECENT POSTS & REPLIES",
      "description": "Find recent posts about your brands, topics and search terms."},
+    {"key": "tiktok", "title": "TikTok", "label": "VIDEOS & COMMENTS",
+     "description": "Collect video captions, counts and comments from searches, hashtags and accounts."},
     {"key": "news", "title": "Online news", "label": "NEWS & HEADLINES",
      "description": "Search Google News for coverage across publishers and watch topics."},
     {"key": "website", "title": "Custom website", "label": "ARTICLES & WEB PAGES",

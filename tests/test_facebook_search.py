@@ -114,7 +114,8 @@ class FacebookSearchUITests(unittest.TestCase):
             return job.id
 
         with patch("dashboard.IS_CLOUD", True), \
-             patch("dashboard.active_collection", side_effect=lambda email: job if started else None), \
+             patch("dashboard.active_collection",
+                   side_effect=lambda email, kind="facebook": job if started and kind == "facebook" else None), \
              patch("dashboard.collection_job", return_value=job), \
              patch("dashboard.start_collection", side_effect=start) as launch, \
              patch("dashboard._run_multi_scrape_async", new_callable=AsyncMock, return_value=[]) as run:

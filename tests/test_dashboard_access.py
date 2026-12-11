@@ -65,7 +65,7 @@ class DashboardAccessTests(unittest.TestCase):
             self.assertEqual(len([button for button in velocity.button if button.label.startswith("Open ")]), 2)
             self.assertNotIn("Velocity Tracker", {tab.label for tab in app.tabs})
             self.assertEqual([button.label for button in app.button if button.key and button.key.startswith("scrape_open_")],
-                             ["Open Facebook →", "Open Oyoshi on Facebook →", "Open X →", "Open Online news →", "Open Custom website →", "Open Reddit"])
+                             ["Open Facebook →", "Open Oyoshi on Facebook →", "Open X →", "Open TikTok →", "Open Online news →", "Open Custom website →", "Open Reddit"])
             verify.assert_called_once_with("signed-token", {"editor@example.com"})
             self.usage_bar.assert_called_once_with("editor@example.com")
 

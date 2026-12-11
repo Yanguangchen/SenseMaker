@@ -70,6 +70,16 @@ from modules.gemini import AUTO_MODEL, GeminiError, list_text_models, normalize_
 from modules.reddit import CAMBODIA_URL, is_reddit_url, reddit_configured
 from modules.x import READ_PRICE_USD, X_SEARCHES, XClient, XError, collect_x, estimate_reads, x_configured
 from modules.websites import MAX_LINKS as MAX_WEBSITE_LINKS, WebsiteError, collect_websites, parse_website_links
+from modules.tiktok import (
+    DEFAULT_COMMENTS as TIKTOK_DEFAULT_COMMENTS, DEFAULT_VIDEOS as TIKTOK_DEFAULT_VIDEOS,
+    MAX_COMMENTS as MAX_TIKTOK_COMMENTS, MAX_SOURCES as MAX_TIKTOK_SOURCES, MAX_VIDEOS as MAX_TIKTOK_VIDEOS,
+    TikTokError, collect_tiktok, collection_summary as tiktok_summary, estimate as tiktok_estimate,
+    parse_tiktok_sources, source_label as tiktok_source_label,
+)
+from modules.tiktok_remote import (
+    forget_sign_in_job, forget_tiktok_profile, remote_tiktok_configured, sign_in_job, start_sign_in,
+    tiktok_proxies, tiktok_sign_in_status,
+)
 from modules.website_presets_ui import render_website_presets
 from modules.signals import NON_CONTENT_TYPES, SIGNAL_LABELS, is_analyzable, is_flagged, watch_terms
 from modules.saved_links import is_facebook_link, library_owner_id, load_saved_links, parse_links, remove_saved_links, save_links
@@ -1436,6 +1446,7 @@ div[data-testid="stDialog"] [role="dialog"] {
   .st-key-auth_gateway,
   .st-key-sm_source_card_facebook,
   .st-key-sm_source_card_x,
+  .st-key-sm_source_card_tiktok,
   .st-key-sm_source_card_news,
   .st-key-sm_source_card_website {
     /* Individual translate keeps the existing hover transform independent. */
@@ -1443,6 +1454,7 @@ div[data-testid="stDialog"] [role="dialog"] {
   }
   .st-key-sm_source_card_facebook { --sm-load-delay: 40ms; }
   .st-key-sm_source_card_x { --sm-load-delay: 80ms; }
+  .st-key-sm_source_card_tiktok { --sm-load-delay: 100ms; }
   .st-key-sm_source_card_news { --sm-load-delay: 120ms; }
   .st-key-sm_source_card_website { --sm-load-delay: 160ms; }
 
@@ -1452,6 +1464,7 @@ div[data-testid="stDialog"] [role="dialog"] {
   .st-key-auth_gateway:focus-within,
   .st-key-sm_source_card_facebook:focus-within,
   .st-key-sm_source_card_x:focus-within,
+  .st-key-sm_source_card_tiktok:focus-within,
   .st-key-sm_source_card_news:focus-within,
   .st-key-sm_source_card_website:focus-within {
     opacity: 1 !important;
@@ -1589,13 +1602,14 @@ def _render_autosave_status(collection: dict[str, Any], retry_key: str,
 
 
 def _show_collection_progress(completed: int, total: int, activity: dict[str, tuple[str, int]],
-                              started_at: float, *, posts: int = 0, stopping: bool = False) -> None:
+                              started_at: float, *, posts: int = 0, stopping: bool = False,
+                              noun: str = "posts") -> None:
     elapsed = max(0, int(time.time() - started_at))
     duration = f"{elapsed // 60}m {elapsed % 60:02d}s" if elapsed >= 60 else f"{elapsed}s"
     posts = max(posts, sum(count for _message, count in activity.values()))
     status = "Stopping collection" if stopping else "Collection running"
     st.progress(completed / max(total, 1), text=(
-        f"{status} · {completed} of {total} sources finished · {posts} posts collected · {duration} elapsed"))
+        f"{status} · {completed} of {total} sources finished · {posts} {noun} collected · {duration} elapsed"))
     for url, (message, _count) in activity.items():
         if message != "Source finished":
             st.caption(f"{message} · {url}")
@@ -2475,6 +2489,358 @@ def _render_website_collect_step() -> None:
         st.rerun()
 
 
+TIKTOK_STEP_KEY = "tiktok_wizard_step"
+TIKTOK_STEPS = ["Choose videos", "Collect videos"]
+TIKTOK_MEMO_KEY = "tiktok_options_memo"
+TIKTOK_STATUS_CACHE = "tiktok_sign_in_status_cache"
+TIKTOK_FIELDS = (("tiktok_searches", "searches"), ("tiktok_links", "links"),
+                 ("tiktok_video_limit", "videos"), ("tiktok_comment_limit", "comments"))
+
+
+def _tiktok_options() -> Dict[str, Any]:
+    return st.session_state.setdefault(TIKTOK_MEMO_KEY, {
+        "searches": "", "links": "", "videos": TIKTOK_DEFAULT_VIDEOS, "comments": TIKTOK_DEFAULT_COMMENTS})
+
+
+def _tiktok_collection_blocked() -> str:
+    """Why TikTok collection cannot start in this deployment, or an empty string."""
+    if IS_CLOUD and not remote_tiktok_configured():
+        return ("TikTok collection on the hosted app needs Browserbase. "
+                "Ask an administrator to set BROWSERBASE_API_KEY.")
+    return ""
+
+
+def _tiktok_access(email: str) -> bool:
+    from modules.auth import allowed_emails, verify_access
+    try:
+        return verify_access(st.session_state.get("auth_token", ""), allowed_emails()) == email
+    except Exception:
+        return False
+
+
+def _finish_tiktok_job(job: Any) -> None:
+    st.session_state.pop(TIKTOK_STATUS_CACHE, None)  # A collection updates the saved sign-in status.
+    rows = list(job.results)
+    collection = {"sources": list(job.urls), "rows": rows, "error": job.error or (
+        "Collection cancelled. Finished videos have been kept." if job.status == "cancelled" else "")}
+    st.session_state["tiktok_collection"] = collection
+    _remember_collection(rows, "TikTok", job.finished_at)
+    if job.error:
+        notify_sound("error")
+    _autosave_collection(collection, "TikTok")
+
+
+@st.fragment(run_every=2)
+def _render_tiktok_collection_progress(email: str, job_id: str) -> None:
+    # Fragment reruns bypass main(), so recheck the signed-in identity here too.
+    if not _tiktok_access(email):
+        cancel_collection(email, job_id)
+        st.rerun(scope="app")
+    job = collection_job(email, job_id)
+    if job is None or job.status not in {"running", "cancelling"}:
+        st.session_state.pop("tiktok_collection_job", None)
+        if job is not None:
+            _finish_tiktok_job(job)
+        else:
+            st.session_state["tiktok_collection"] = {
+                "sources": [], "rows": [], "error": "The collection ended when the app restarted. Please try again."}
+        st.rerun(scope="app")
+    show_running_glow()
+    _show_collection_progress(job.completed, len(job.urls), job.activity, job.started_at,
+                              posts=sum(row.get("source_type") not in NON_CONTENT_TYPES for row in job.results),
+                              stopping=job.status == "cancelling", noun="videos")
+    if job.status == "cancelling":
+        st.info("Stopping collection and closing the TikTok browser…")
+    else:
+        st.caption("You can close this window or switch workspaces. Collection continues in the background.")
+    if st.button("Cancel collection", key="cancel_tiktok_collection", disabled=job.status == "cancelling"):
+        cancel_collection(email, job_id)
+
+
+@st.fragment(run_every=2)
+def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
+    if not _tiktok_access(email):
+        job = sign_in_job(email, job_id)
+        if job:
+            job.cancel.set()
+        st.rerun(scope="app")
+    job = sign_in_job(email, job_id)
+    if job is None or job.status in {"complete", "error"}:
+        st.session_state.pop("tiktok_sign_in_job", None)
+        st.session_state.pop(TIKTOK_STATUS_CACHE, None)
+        if job is None:
+            st.session_state["tiktok_sign_in_error"] = "The TikTok window ended. Open it again to continue."
+        elif job.error:
+            st.session_state["tiktok_sign_in_error"] = job.error
+        else:
+            st.session_state["tiktok_sign_in_notice"] = (
+                "TikTok sign-in saved. You can now collect videos." if job.signed_in else
+                "TikTok window closed. Your private TikTok profile keeps any verification you finished there.")
+        forget_sign_in_job(email, job_id)
+        st.rerun(scope="app")
+    if job.status == "saving":
+        st.status("Saving your TikTok browser profile…", state="running")
+        return
+    if not job.live_url:
+        st.status("Opening the TikTok window…", state="running")
+        if st.button("Cancel", key="cancel_tiktok_sign_in"):
+            job.cancel.set()
+        return
+    import streamlit.components.v1 as components
+    st.info("Sign in to TikTok below, or finish any puzzle TikTok shows, then click **Save TikTok sign-in**. "
+            "The window stays open for up to four minutes.")
+    if job.notice:
+        st.warning(job.notice)
+    components.iframe(job.live_url, height=650, scrolling=True)
+    st.link_button("Open the TikTok window in a new tab", job.live_url)
+    save, close = st.columns(2)
+    if save.button("Save TikTok sign-in", key="save_tiktok_sign_in", type="primary", use_container_width=True,
+                   disabled=job.status != "waiting" or job.finish.is_set()):
+        job.finish.set()
+    if close.button("Close window", key="close_tiktok_sign_in", use_container_width=True,
+                    help="Keeps any puzzle or sign-in you finished, without requiring a sign-in."):
+        job.cancel.set()
+    if job.status == "checking" or job.finish.is_set():
+        st.status("Checking your TikTok sign-in…", state="running")
+
+
+def _tiktok_status(email: str) -> Dict[str, Any]:
+    """The saved sign-in status, read at most every 30 seconds while someone types in step 1."""
+    cached = st.session_state.get(TIKTOK_STATUS_CACHE)
+    if cached and cached[0] == email and time.time() - cached[1] < 30:
+        return cached[2]
+    try:
+        status = tiktok_sign_in_status(email)
+    except Exception:
+        logging.getLogger(__name__).warning("TikTok sign-in status could not be read")
+        return {"signed_in": False, "busy": False}
+    st.session_state[TIKTOK_STATUS_CACHE] = (email, time.time(), status)
+    return status
+
+
+def _begin_tiktok_sign_in(email: str) -> None:
+    if _tiktok_access(email):
+        st.session_state.pop(TIKTOK_STATUS_CACHE, None)
+        st.session_state["tiktok_sign_in_job"] = start_sign_in(email)
+
+
+def _forget_tiktok_sign_in(email: str) -> None:
+    if not _tiktok_access(email):
+        return
+    st.session_state.pop(TIKTOK_STATUS_CACHE, None)
+    try:
+        forget_tiktok_profile(email)
+        st.session_state["tiktok_sign_in_notice"] = "Your TikTok sign-in and private browser profile were removed."
+    except TikTokError as exc:
+        st.session_state["tiktok_sign_in_error"] = str(exc)
+    except Exception:
+        logging.getLogger(__name__).exception("TikTok profile could not be removed")
+        st.session_state["tiktok_sign_in_error"] = "Your TikTok sign-in could not be removed. Please try again."
+
+
+def _render_tiktok_sign_in(email: str, *, busy: bool) -> None:
+    if not remote_tiktok_configured():
+        st.caption("Collection uses this computer's browser without a TikTok sign-in, so it reads only what "
+                   "TikTok shows signed-out visitors. Set BROWSERBASE_API_KEY to add a private TikTok profile.")
+        return
+    with st.container(border=True, key="tiktok_connection"):
+        if st.session_state.get("tiktok_sign_in_notice"):
+            st.success(st.session_state.pop("tiktok_sign_in_notice"))
+        if st.session_state.get("tiktok_sign_in_error"):
+            st.error(st.session_state.pop("tiktok_sign_in_error"))
+        job_id = st.session_state.get("tiktok_sign_in_job")
+        if job_id:
+            _render_tiktok_sign_in_progress(email, job_id)
+            return
+        status = _tiktok_status(email)
+        busy = busy or status["busy"]
+        if status["signed_in"]:
+            st.markdown("**Signed in to TikTok**")
+            st.caption("Your sign-in is saved in a private browser profile for your CrisisRadar account.")
+            again, forget = st.columns(2)
+            again.button("Open TikTok window", key="tiktok_sign_in_btn", use_container_width=True, disabled=busy,
+                         help="Sign in again, or finish a verification puzzle TikTok showed during collection.",
+                         on_click=_begin_tiktok_sign_in, args=(email,))
+            forget.button("Remove TikTok sign-in", key="tiktok_forget_btn", use_container_width=True,
+                          disabled=busy, on_click=_forget_tiktok_sign_in, args=(email,))
+        else:
+            st.markdown("**TikTok sign-in (optional)**")
+            st.caption("TikTok shows more search results and comments to signed-in visitors. Use a dedicated "
+                       "TikTok account: TikTok can restrict accounts it thinks are automated. The same window "
+                       "also lets you finish a verification puzzle by hand.")
+            st.button("Sign in to TikTok", key="tiktok_sign_in_btn", disabled=busy,
+                      on_click=_begin_tiktok_sign_in, args=(email,))
+        if busy:
+            st.caption("Available when the current TikTok collection finishes.")
+
+
+def _render_tiktok_sources_step() -> None:
+    memo = _tiktok_options()
+    for key, field in TIKTOK_FIELDS:
+        # Streamlit drops widget state while this step is hidden; restore the earlier drafts.
+        if key not in st.session_state:
+            st.session_state[key] = memo[field]
+    searches = st.text_area("Search terms (one per line)", key="tiktok_searches", height=110,
+                            placeholder="oyoshi\nThailand Cambodia border\nboycott Thai products",
+                            help="Each line runs one TikTok video search.")
+    links = st.text_area("TikTok links (one per line)", key="tiktok_links", height=110,
+                         placeholder="https://www.tiktok.com/@account/video/7312345678901234567\n"
+                                     "https://www.tiktok.com/tag/cambodia\nhttps://www.tiktok.com/@account",
+                         help="Video, account, hashtag or search links. Short vm.tiktok.com links work too.")
+    videos_column, comments_column = st.columns(2)
+    videos = videos_column.number_input("Videos per search, hashtag or account", min_value=1,
+                                        max_value=MAX_TIKTOK_VIDEOS, step=1, key="tiktok_video_limit")
+    comments = comments_column.number_input("Comments per video", min_value=0, max_value=MAX_TIKTOK_COMMENTS,
+                                            step=5, key="tiktok_comment_limit")
+    memo.update(searches=searches, links=links, videos=int(videos), comments=int(comments))
+    sources, invalid = parse_tiktok_sources(links, searches)
+    ready = not invalid and 0 < len(sources) <= MAX_TIKTOK_SOURCES
+    st.session_state["tiktok_wizard_sources"] = sources if ready else []
+    if invalid:
+        st.error("Use TikTok video, account, hashtag or search links, one per line. "
+                 "Search terms are limited to 100 characters.")
+        st.code("\n".join(invalid[:5]), language=None)
+    if len(sources) > MAX_TIKTOK_SOURCES:
+        st.error(f"Use up to {MAX_TIKTOK_SOURCES} search terms and links per collection.")
+    if not sources:
+        st.caption("Add a search term or a TikTok link to continue.")
+    elif ready:
+        bounds = tiktok_estimate(sources, int(videos), int(comments))
+        st.caption(f"{len(sources)} source{'s' if len(sources) != 1 else ''} · up to {bounds['videos']:,} videos "
+                   f"and {bounds['comments']:,} comments · opens up to {bounds['pages']:,} TikTok pages.")
+        if int(comments):
+            st.caption("Reading comments opens each video's own page, which takes longer and uses more "
+                       "Browserbase time. Set comments to 0 for captions and counts only.")
+
+
+def _start_tiktok_collection(email: str, sources: List[str], memo: Dict[str, Any], *, headless: bool) -> None:
+    videos, comments = int(memo["videos"]), int(memo["comments"])
+    owner = email if remote_tiktok_configured() else None
+
+    async def run(progress, partial, activity):
+        return await collect_tiktok(sources, max_videos=videos, max_comments=comments, owner=owner,
+                                    headless=headless, on_progress=progress, on_results=partial,
+                                    on_activity=activity)
+
+    st.session_state.pop("tiktok_collection", None)
+    st.session_state["tiktok_collection_job"] = start_collection(email, sources, run, kind="tiktok")
+
+
+def _render_tiktok_results(collection: Dict[str, Any]) -> None:
+    _render_autosave_status(collection, "retry_tiktok_save")
+    if collection.get("error"):
+        st.error(collection["error"])
+    rows = collection.get("rows") or []
+    for issue in (row for row in rows if row.get("source_type") in NON_CONTENT_TYPES):
+        st.warning(f"{tiktok_source_label(str(issue.get('target_url') or ''))}: "
+                   f"{issue.get('raw_text', 'Collection incomplete')}")
+    videos = [row for row in rows if row.get("source_type") not in NON_CONTENT_TYPES]
+    summary = tiktok_summary(rows)
+    st.write(f"**Videos collected:** {summary['videos']} · **Comments collected:** {summary['comments']}")
+    if not videos:
+        st.info("No TikTok videos were collected. Check the notices above, or try other search terms.")
+        return
+    st.dataframe(pd.DataFrame([{
+        "Video": row["url"], "Caption": row["raw_text"][:200],
+        "Views": row.get("reported_view_count"), "Likes": row.get("reported_reaction_count"),
+        "Comments on TikTok": row.get("reported_comment_count"), "Comments collected": row.get("comment_count", 0),
+        "Shares": row.get("reported_share_count"), "Source": tiktok_source_label(row.get("target_url", "")),
+    } for row in videos]), hide_index=True, use_container_width=True,
+        column_config={"Video": st.column_config.LinkColumn("Video")})
+    with st.expander("Raw JSON Output"):
+        st.json(videos)
+
+
+def _render_tiktok_collect_step(email: str) -> None:
+    memo = _tiktok_options()
+    sources = list(st.session_state.get("tiktok_wizard_sources", []))
+    job_id = st.session_state.get("tiktok_collection_job")
+    if not job_id:
+        st.caption(f"{len(sources)} source{'s' if len(sources) != 1 else ''} · {memo['videos']} videos per search, "
+                   f"hashtag or account · {memo['comments']} comments per video. Go back to change them.")
+        with st.expander(f"Sources for this collection ({len(sources)})"):
+            st.code("\n".join(tiktok_source_label(url) for url in sources) or "No sources yet.", language=None)
+    blocked = _tiktok_collection_blocked()
+    if blocked:
+        st.info(blocked)
+    elif remote_tiktok_configured():
+        proxy = " through a residential proxy" if tiktok_proxies() else ""
+        st.caption(f"Runs in your private Browserbase TikTok profile{proxy}. Uses Browserbase browser minutes"
+                   f"{' and proxy data' if proxy else ''}. Collected videos save automatically.")
+    else:
+        st.caption("Runs in this computer's browser. Collected videos save automatically.")
+    show_browser = False
+    if not IS_CLOUD and not remote_tiktok_configured():
+        show_browser = st.checkbox("Show the browser window", key="tiktok_show_browser", disabled=bool(job_id),
+                                   help="Lets you watch the collection and finish a TikTok puzzle by hand.")
+    if job_id:
+        _render_tiktok_collection_progress(email, job_id)
+    pending_save = _collection_save_pending("tiktok_collection")
+    disabled = (bool(job_id) or not sources or bool(blocked) or pending_save
+                or bool(st.session_state.get("tiktok_sign_in_job")))
+    # The button stays while collecting, disabled, so the step keeps its layout.
+    if st.button("Collecting videos…" if job_id else "Collect TikTok videos", key="collect_tiktok_videos",
+                 type="primary", use_container_width=True, disabled=disabled) and not disabled:
+        _start_tiktok_collection(email, sources, memo, headless=IS_CLOUD or not show_browser)
+        st.rerun()
+    collection = st.session_state.get("tiktok_collection")
+    if collection and not job_id:
+        _render_tiktok_results(collection)
+
+
+def _render_tiktok_workspace(user_email: str = "") -> None:
+    """Open the guided steps in a focused modal: choose searches and links, then collect videos."""
+    labels = TIKTOK_STEPS
+    active_job = active_collection(user_email, kind="tiktok") if user_email else None
+    if active_job:
+        st.session_state["tiktok_collection_job"] = active_job.id
+    collecting = bool(st.session_state.get("tiktok_collection_job"))
+    current = st.session_state.get(TIKTOK_STEP_KEY, labels[0])
+    if collecting or current not in labels:
+        current = labels[-1] if collecting else labels[0]
+    st.session_state[TIKTOK_STEP_KEY] = current
+    index = labels.index(current)
+    if _focus_modal_open("tiktok"):
+        _tiktok_steps_modal(user_email, labels, index)
+        return
+    with st.container(border=True, key="tiktok_overview"):
+        st.subheader("TikTok")
+        st.caption("Collect video captions, public counts and comments from TikTok searches, hashtags, "
+                   f"accounts and videos. Up to {MAX_TIKTOK_SOURCES} sources per run.")
+        sources = st.session_state.get("tiktok_wizard_sources", [])
+        st.caption(f"{len(sources)} source{'s' if len(sources) != 1 else ''} ready to collect.")
+        collection = st.session_state.get("tiktok_collection")
+        if collection and not collecting:
+            summary = tiktok_summary(collection.get("rows") or [])
+            st.caption(f"Last collection: {summary['videos']} videos and {summary['comments']} comments. "
+                       "Open the steps to review them.")
+        if collecting:
+            _render_tiktok_collection_progress(user_email, st.session_state["tiktok_collection_job"])
+        _render_focus_trigger("tiktok", labels, index, "Start collecting TikTok videos")
+
+
+@st.dialog("Collect TikTok videos", width="large", on_dismiss=_close_focus_modal)
+def _tiktok_steps_modal(user_email: str, labels: List[str], index: int) -> None:
+    # Dialog widgets rerun independently of main(), including its sign-in gate.
+    if user_email and not _tiktok_access(user_email):
+        _close_focus_modal()
+        st.rerun()
+    # Dialog reruns retain their original call arguments. Read the live step instead.
+    current = st.session_state.get(TIKTOK_STEP_KEY, labels[index] if index < len(labels) else labels[0])
+    if current not in labels:
+        current = labels[0]
+    index = labels.index(current)
+    _render_step_header(labels, index)
+    if current == labels[0]:
+        _render_tiktok_sign_in(user_email, busy=bool(st.session_state.get("tiktok_collection_job")))
+        _render_tiktok_sources_step()
+        can_continue = bool(st.session_state.get("tiktok_wizard_sources"))
+    else:
+        _render_tiktok_collect_step(user_email)
+        can_continue = False
+    _render_step_nav(TIKTOK_STEP_KEY, labels, index, can_continue)
+
+
 ANALYSIS_STEP_KEY = "analysis_wizard_step"
 ANALYSIS_MEMO_KEY = "analysis_selection_memo"
 ANALYSIS_WATCH_MEMO_KEY = "analysis_watch_terms_memo"
@@ -2773,7 +3139,7 @@ def _select_scrape_source(source: str | None) -> None:
     _close_focus_modal()
     if st.session_state.get("x_focus_open"):
         _close_x_collection_dialog()
-    if source in {"facebook", "facebook_search", "website"}:
+    if source in {"facebook", "facebook_search", "website", "tiktok"}:
         _open_focus_modal("facebook" if source == "facebook_search" else source)
     elif source == "x":
         _open_x_collection_dialog()
@@ -2792,6 +3158,8 @@ def _render_scrape_workspace(user_email: str, facebook_session: FacebookSession)
             _render_news_workspace()
         with st.container(key="sm_scrape_panel_x"):
             _render_x_workspace(user_email)
+        with st.container(key="sm_scrape_panel_tiktok"):
+            _render_tiktok_workspace(user_email)
         with st.container(key="sm_scrape_panel_website"):
             _render_website_workspace(user_email)
     with saved_links_tab:
