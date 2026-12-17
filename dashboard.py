@@ -2609,8 +2609,8 @@ def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
     if qr_page.button("QR code for the TikTok app", key="tiktok_qr_page", use_container_width=True,
                       disabled=not waiting, help="Scan it with the TikTok app on your phone; the page shows how."):
         job.show = "qrcode"
-    components.iframe(job.live_url, height=650, scrolling=True)
-    st.caption("The window has no address bar: use the buttons above to go back to a sign-in page. "
+    components.iframe(job.live_url, height=720, scrolling=True)
+    st.caption("If the window shows another page, use the buttons above to go back to a sign-in page. "
                "If Google, Facebook or Apple sign-in fails here, use email or the QR code instead.")
     st.link_button("Open the TikTok window in a new tab", job.live_url)
     save, close = st.columns(2)
