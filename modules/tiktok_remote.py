@@ -43,6 +43,10 @@ SIGN_IN_PAGES = {
     "email": "https://www.tiktok.com/login/phone-or-email/email",
     "qrcode": "https://www.tiktok.com/login/qrcode",
 }
+# A desktop-sized window. In a short window TikTok squeezes its sign-in fields into a strip
+# with almost no height, which the live window cannot scroll.
+VIEWPORT = {"width": 1280, "height": 800}
+_FIRST_FIELD = 'form input:not([type="hidden"])'
 _OFF = {"off", "false", "0", "no", "none"}
 _ON = {"", "on", "true", "1", "yes", "auto"}
 _jobs: dict[tuple[str, str], "SignInJob"] = {}
@@ -71,6 +75,7 @@ def session_options(context_id: str, timeout_seconds: int) -> dict[str, Any]:
     browser_settings: dict[str, Any] = {
         "context": {"id": context_id, "persist": True},
         "record_session": False, "log_session": False, "solve_captchas": True,
+        "viewport": dict(VIEWPORT),
     }
     if str(get_setting("TIKTOK_VERIFIED_BROWSER") or "").strip().lower() in _ON - {""}:
         browser_settings["verified"] = True  # Browserbase's Verified browser, on plans that include it.
@@ -293,17 +298,23 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                                          on_ready=lambda url: setattr(job, "live_url", url)) as context:
             page = context.pages[0] if context.pages else await context.new_page()
 
-            async def show(url: str) -> None:
+            async def show(name: str) -> None:
                 nonlocal page
                 if page.is_closed():
                     pages = [candidate for candidate in context.pages if not candidate.is_closed()]
                     page = pages[0] if pages else await context.new_page()
                 try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                    await page.goto(SIGN_IN_PAGES[name], wait_until="domcontentloaded", timeout=30_000)
+                    if name == "email":
+                        # Bring the fields into view even if TikTok still lays the form out in a short box.
+                        await page.wait_for_selector(_FIRST_FIELD, state="attached", timeout=8_000)
+                        await page.evaluate(
+                            "selector => document.querySelector(selector)?.scrollIntoView({block: 'center'})",
+                            _FIRST_FIELD)
                 except BrowserError:
                     pass  # The person can finish a slow page load in the live window.
 
-            await show(SIGN_IN_PAGES["email"])
+            await show("email")
             # A profile that is already signed in opened the window for a puzzle or another account,
             # so only a new sign-in saves and closes the window by itself.
             watch = not await tiktok_signed_in(context)
@@ -319,7 +330,7 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                 if job.show:
                     requested, job.show = job.show, ""
                     if requested in SIGN_IN_PAGES:
-                        await show(SIGN_IN_PAGES[requested])
+                        await show(requested)
                 asked = job.finish.is_set()
                 if asked or (watch and time.monotonic() >= next_check):
                     if asked:
