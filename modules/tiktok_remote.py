@@ -44,6 +44,32 @@ SIGN_IN_PAGES = {
     "qrcode": "https://www.tiktok.com/login/qrcode",
 }
 _FIRST_FIELD = 'form input:not([type="hidden"])'
+# Chrome's own windows open outside the page, where the live window's clicks cannot reach them,
+# and the page ignores every click until someone answers them. Chrome opens one ("Open xdg-open?")
+# when a page tries to open an app through a link such as snssdk1233: (the TikTok app) or mailto:.
+# This stops those links before Chrome sees them: in the page, in links and in frames. It runs in
+# every page in the sign-in window. Chrome's own pages (chrome:) open no app; the window uses its settings.
+_APP_LINK_GUARD = """(() => {
+  const web = new Set(["http:", "https:", "about:", "blob:", "data:", "javascript:", "chrome:"]);
+  const opensApp = url => {
+    try { return !web.has(new URL(url, location.href).protocol); } catch (error) { return false; }
+  };
+  if (window.navigation) {
+    navigation.addEventListener("navigate", event => {
+      if (event.cancelable && opensApp(event.destination.url)) event.preventDefault();
+    });
+  }
+  const check = frame => { if (opensApp(frame.getAttribute("src") || "")) frame.remove(); };
+  new MutationObserver(changes => {
+    for (const change of changes) {
+      if (change.target instanceof HTMLIFrameElement) check(change.target);
+      for (const node of change.addedNodes) {
+        if (node instanceof HTMLIFrameElement) check(node);
+        else if (node.querySelectorAll) node.querySelectorAll("iframe").forEach(check);
+      }
+    }
+  }).observe(document, {childList: true, subtree: true, attributes: true, attributeFilter: ["src"]});
+})();"""
 _OFF = {"off", "false", "0", "no", "none"}
 _ON = {"", "on", "true", "1", "yes", "auto"}
 _jobs: dict[tuple[str, str], "SignInJob"] = {}
@@ -286,6 +312,19 @@ async def _confirmed_sign_in(context: Any) -> bool:
     return await tiktok_signed_in(context)
 
 
+async def _turn_off_passkey_window(page: Any) -> None:
+    """Keep a passkey request from opening Chrome's passkey window, which would freeze the page.
+
+    In Chrome's WebAuthn test mode a passkey request just waits, so the person can go back and
+    choose another way to verify. A passkey on their own device could not be used here anyway.
+    """
+    try:
+        cdp = await page.context.new_cdp_session(page)
+        await cdp.send("WebAuthn.enable", {"enableUI": False})
+    except Exception:
+        log.info("Passkey requests could not be kept out of the TikTok sign-in window")
+
+
 async def _sign_in(email: str, job: SignInJob) -> None:
     from playwright.async_api import Error as BrowserError, async_playwright
 
@@ -293,14 +332,22 @@ async def _sign_in(email: str, job: SignInJob) -> None:
     async with async_playwright() as playwright:
         async with remote_tiktok_context(playwright, email, timeout_seconds=SIGN_IN_SECONDS + 30, outcome=outcome,
                                          on_ready=lambda url: setattr(job, "live_url", url)) as context:
+            await context.add_init_script(_APP_LINK_GUARD)
             page = context.pages[0] if context.pages else await context.new_page()
+            prepared = None
 
             async def show(name: str) -> None:
-                nonlocal page
+                nonlocal page, prepared
                 if page.is_closed():
                     pages = [candidate for candidate in context.pages if not candidate.is_closed()]
                     page = pages[0] if pages else await context.new_page()
+                if page is not prepared:
+                    await _turn_off_passkey_window(page)
+                    prepared = page
                 try:
+                    # A blank page first closes any window Chrome left open over the page; reloading
+                    # or opening another TikTok page would not, and the page would stay frozen.
+                    await page.goto("about:blank", timeout=10_000)
                     await page.goto(SIGN_IN_PAGES[name], wait_until="domcontentloaded", timeout=30_000)
                     await undo_saved_zoom(page)
                     if name == "email":
@@ -332,7 +379,6 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                 due = time.monotonic() >= next_check
                 if due:
                     next_check = time.monotonic() + CHECK_SECONDS
-                    await undo_saved_zoom(page)  # In case TikTok's zoom changes while the window is open.
                 asked = job.finish.is_set()
                 if asked or (watch and due):
                     if asked:

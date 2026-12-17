@@ -183,29 +183,121 @@ class PipelineTests(unittest.TestCase):
 
 
 class SavedZoomTests(unittest.IsolatedAsyncioTestCase):
-    def page(self, width):
-        page = MagicMock(evaluate=AsyncMock(return_value=width))
-        page.cdp = MagicMock(send=AsyncMock())
-        page.context.new_cdp_session = AsyncMock(return_value=page.cdp)
+    def page(self, width, url="https://www.tiktok.com/login/qrcode"):
+        """A page laid out `width` CSS pixels wide in the 1280 px window (narrower when a saved zoom shrank it)."""
+        page = MagicMock(url=url)
+        page.width = width
+
+        async def goto(address, **options):
+            page.url = address
+
+        page.goto = AsyncMock(side_effect=goto)
+        page.evaluate = AsyncMock(side_effect=lambda script: page.width)
+        page.context.new_cdp_session = AsyncMock()  # A phone-style override would need one; none is made.
         return page
 
-    async def test_zoomed_page_is_laid_out_at_the_full_window_size(self):
-        page = self.page(320)
-        self.assertTrue(await tiktok.undo_saved_zoom(page))
-        page.cdp.send.assert_awaited_once_with(
-            "Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 800, "deviceScaleFactor": 0, "mobile": True})
+    @staticmethod
+    def settings_page(removes):
+        """Chrome's settings page: removing the saved zoom gives the page its full width again."""
+        async def forget(page):
+            await page.goto(tiktok.SAVED_ZOOMS_PAGE)
+            if removes:
+                page.width = 1280
+            return int(removes)
 
-    async def test_full_width_or_unreadable_pages_are_left_alone(self):
-        for width in (1280, 1200, 0):
-            page = self.page(width)
+        return patch.object(tiktok, "forget_saved_zooms", AsyncMock(side_effect=forget))
+
+    async def test_zoomed_page_removes_the_saved_zoom_and_opens_again(self):
+        page = self.page(320)
+        with self.settings_page(removes=True):
+            self.assertTrue(await tiktok.undo_saved_zoom(page))
+        self.assertEqual([call.args[0] for call in page.goto.await_args_list],
+                         [tiktok.SAVED_ZOOMS_PAGE, "https://www.tiktok.com/login/qrcode"])
+        page.context.new_cdp_session.assert_not_awaited()
+
+    async def test_a_zoom_that_cannot_be_removed_is_left_as_it_is(self):
+        # Overriding it would make every click from the live window land in the wrong place.
+        for failure in ("kept", "unavailable"):
+            with self.subTest(failure):
+                page = self.page(320)
+                with self.settings_page(removes=False) as forget:
+                    if failure == "unavailable":
+                        forget.side_effect = RuntimeError("net::ERR_BLOCKED_BY_ADMINISTRATOR")
+                    self.assertFalse(await tiktok.undo_saved_zoom(page))
+                self.assertEqual(page.url, "https://www.tiktok.com/login/qrcode")  # Back from the settings page.
+                page.context.new_cdp_session.assert_not_awaited()
+
+    async def test_page_that_does_not_come_back_from_chrome_is_left_alone(self):
+        page = self.page(320)
+        opens = page.goto.side_effect
+
+        async def goto(address, **options):
+            if address != tiktok.SAVED_ZOOMS_PAGE:
+                page.url = "chrome-error://chromewebdata/"
+                raise RuntimeError("net::ERR_FAILED")
+            await opens(address)
+
+        page.goto.side_effect = goto
+        with self.settings_page(removes=True):
             self.assertFalse(await tiktok.undo_saved_zoom(page))
-            page.context.new_cdp_session.assert_not_awaited()
-        page = self.page(320)
-        page.evaluate.side_effect = RuntimeError("Navigation in progress")
-        self.assertFalse(await tiktok.undo_saved_zoom(page))
-        page = self.page(320)
-        page.cdp.send.side_effect = RuntimeError("Not supported")
-        self.assertFalse(await tiktok.undo_saved_zoom(page))
+        self.assertEqual(page.goto.await_count, 2)  # Nothing more is done to Chrome's error page.
+
+    async def test_full_width_unreadable_or_non_web_pages_are_left_alone(self):
+        with self.settings_page(removes=True) as forget:
+            for width in (1280, 1200, 0):
+                self.assertFalse(await tiktok.undo_saved_zoom(self.page(width)))
+            page = self.page(320)
+            page.evaluate.side_effect = RuntimeError("Navigation in progress")
+            self.assertFalse(await tiktok.undo_saved_zoom(page))
+            self.assertFalse(await tiktok.undo_saved_zoom(self.page(320, url="chrome-error://chromewebdata/")))
+        forget.assert_not_awaited()
+
+
+class ForgetSavedZoomsTests(unittest.IsolatedAsyncioTestCase):
+    """Chrome's settings page, where each saved zoom level has a button that removes it."""
+
+    def settings(self, rows, removes=True):
+        page = MagicMock(goto=AsyncMock(), wait_for_url=AsyncMock())
+        page.rows = rows
+        remove = MagicMock(count=AsyncMock(side_effect=lambda: page.rows))
+
+        async def click(**options):
+            if removes:
+                page.rows -= 1
+
+        remove.first.click = AsyncMock(side_effect=click)
+        remove.first.wait_for = AsyncMock(side_effect=None if rows else TimeoutError("No saved zoom levels"))
+        page.locator = MagicMock(return_value=remove)
+        page.remove = remove
+        patch("modules.tiktok.asyncio.sleep", AsyncMock()).start()
+        self.addCleanup(patch.stopall)
+        return page
+
+    async def test_every_saved_zoom_is_removed(self):
+        page = self.settings(rows=3)
+        self.assertEqual(await tiktok.forget_saved_zooms(page), 3)
+        page.goto.assert_awaited_once_with(tiktok.SAVED_ZOOMS_PAGE, timeout=10_000)
+        self.assertEqual(page.remove.first.click.await_count, 3)
+
+    async def test_an_empty_list_removes_nothing(self):
+        page = self.settings(rows=0)
+        self.assertEqual(await tiktok.forget_saved_zooms(page), 0)
+        page.remove.first.click.assert_not_awaited()
+
+    async def test_a_zoom_chrome_keeps_is_clicked_only_once(self):
+        page = self.settings(rows=2, removes=False)
+        self.assertEqual(await tiktok.forget_saved_zooms(page), 0)
+        page.remove.first.click.assert_awaited_once()
+
+    async def test_a_settings_page_that_cannot_open_waits_for_chromes_error_page(self):
+        page = self.settings(rows=1)
+        page.goto.side_effect = RuntimeError("net::ERR_BLOCKED_BY_ADMINISTRATOR")
+        with self.assertRaises(RuntimeError):
+            await tiktok.forget_saved_zooms(page)
+        waits_for = page.wait_for_url.await_args.args[0]
+        self.assertTrue(waits_for("chrome-error://chromewebdata/"))
+        self.assertFalse(waits_for("https://www.tiktok.com/login/qrcode"))
+        page.remove.first.click.assert_not_awaited()
 
 
 class JobKindTests(unittest.TestCase):

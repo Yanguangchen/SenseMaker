@@ -45,6 +45,9 @@ SIGNED_IN_COOKIES = {"sessionid", "sessionid_ss", "sid_tt"}
 BLOCKED_MEDIA = ["*/video/tos/*", "*mime_type=video*", "*.mp4*", "*.m4s*", "*.m3u8*"]
 # The remote browser's window: desktop-sized, so TikTok's pages have room for their sign-in fields.
 VIEWPORT = {"width": 1280, "height": 800}
+# Chrome's own list of the zoom levels saved for sites, with a button that removes each one.
+SAVED_ZOOMS_PAGE = "chrome://settings/content/zoomLevels"
+_REMOVE_SAVED_ZOOM = "zoom-levels cr-icon-button.icon-clear"
 _HANDLE = re.compile(r"[A-Za-z0-9._]{1,24}")
 _CODE = re.compile(r"[A-Za-z0-9]{5,20}")
 _ID = re.compile(r"\d{6,25}")
@@ -447,24 +450,86 @@ async def _pass_checks(page: Any, *, seconds: float | None = None) -> None:
         await _pause(page, 1300, 1700)
 
 
+async def _shrunk(page: Any) -> bool:
+    """Whether a zoom level shrank the page's layout to under 90% of the window."""
+    width = await page.evaluate("() => window.innerWidth")
+    return 0 < width < VIEWPORT["width"] * 0.9
+
+
+async def forget_saved_zooms(page: Any) -> int:
+    """Remove every zoom level saved in the browser profile, on Chrome's own settings page.
+
+    The profile is only used for TikTok, so a zoom saved in it is a mistake. This leaves `page` on the
+    settings page and returns how many zoom levels it removed.
+    """
+    try:
+        await page.goto(SAVED_ZOOMS_PAGE, timeout=10_000)
+    except Exception:
+        # Chrome puts an error page there a moment later. Let it open now, or it would cut off
+        # the page's way back.
+        try:
+            await page.wait_for_url(lambda url: url.startswith("chrome-error:"), timeout=3_000)
+        except Exception:
+            pass
+        raise
+    remove = page.locator(_REMOVE_SAVED_ZOOM)
+    try:
+        await remove.first.wait_for(timeout=5_000)  # The list fills in after the page opens.
+    except Exception:
+        return 0
+    removed = 0
+    for _ in range(20):
+        count = await remove.count()
+        if not count:
+            break
+        await remove.first.click(timeout=5_000)
+        for _ in range(30):  # Up to 3 seconds for the list to drop it.
+            if await remove.count() < count:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            return removed  # Chrome kept it: stop rather than click the same button again.
+        removed += 1
+    return removed
+
+
+async def _remove_saved_zooms_and_reopen(page: Any) -> None:
+    url = page.url
+    try:
+        await forget_saved_zooms(page)
+    except Exception:
+        pass  # Chrome's settings page may not be available in the remote browser.
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+    except Exception:
+        if urlsplit(page.url).scheme not in {"http", "https"}:
+            raise  # Still on Chrome's own page: nothing more is done to it.
+
+
 async def undo_saved_zoom(page: Any) -> bool:
     """Give the page the whole window again if a zoom level saved in the browser profile shrank it.
 
     Chrome remembers a zoom level for each site, and Browserbase profiles keep it between sessions.
     Zoomed in far enough, TikTok lays its pages out in a sliver of the window and its sign-in fields
-    disappear. Remote control cannot reset a saved zoom, but Chrome ignores it while a mobile-style
-    window override is set, so the page is laid out at the full window size again.
+    disappear. Chrome's remote control has no command that resets a saved zoom, so the page visits
+    Chrome's settings page, removes the saved zoom levels there and opens again. The profile keeps
+    the change.
+
+    Chrome can instead be told to ignore the zoom with a phone-style window override, but it still
+    scales clicks sent through remote control, as the live window sends them, by the saved zoom, so
+    they land far from where they were aimed. The override also makes pages look partly like a
+    phone's. A zoom that cannot be removed is therefore left as it is.
     """
     try:
-        width = await page.evaluate("() => window.innerWidth")
-        if not 0 < width < VIEWPORT["width"] * 0.9:
+        if not await _shrunk(page) or urlsplit(page.url).scheme not in {"http", "https"}:
             return False
-        cdp = await page.context.new_cdp_session(page)
-        # deviceScaleFactor 0 keeps the browser's own pixel density. The override lasts across navigations.
-        await cdp.send("Emulation.setDeviceMetricsOverride", {**VIEWPORT, "deviceScaleFactor": 0, "mobile": True})
+        await _remove_saved_zooms_and_reopen(page)
+        if await _shrunk(page):
+            log.warning("A zoom level saved in the TikTok profile shrank its pages and could not be removed")
+            return False
     except Exception:
         return False
-    log.info("A saved zoom level shrank the TikTok page; laying it out at the full window size")
+    log.info("Removed a saved zoom level that shrank TikTok's pages")
     return True
 
 
