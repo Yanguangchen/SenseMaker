@@ -48,9 +48,9 @@ _FIRST_FIELD = 'form input:not([type="hidden"])'
 # and the page ignores every click until someone answers them. Chrome opens one ("Open xdg-open?")
 # when a page tries to open an app through a link such as snssdk1233: (the TikTok app) or mailto:.
 # This stops those links before Chrome sees them: in the page, in links and in frames. It runs in
-# every page in the sign-in window.
+# every page in the sign-in window. Chrome's own pages (chrome:) open no app; the window uses its settings.
 _APP_LINK_GUARD = """(() => {
-  const web = new Set(["http:", "https:", "about:", "blob:", "data:", "javascript:"]);
+  const web = new Set(["http:", "https:", "about:", "blob:", "data:", "javascript:", "chrome:"]);
   const opensApp = url => {
     try { return !web.has(new URL(url, location.href).protocol); } catch (error) { return false; }
   };
@@ -379,7 +379,6 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                 due = time.monotonic() >= next_check
                 if due:
                     next_check = time.monotonic() + CHECK_SECONDS
-                    await undo_saved_zoom(page)  # In case TikTok's zoom changes while the window is open.
                 asked = job.finish.is_set()
                 if asked or (watch and due):
                     if asked:

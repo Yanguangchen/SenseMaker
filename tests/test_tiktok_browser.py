@@ -236,6 +236,25 @@ FIELD_SHOWN = """() => {
 }"""
 
 
+def zoomed_profile(test, host):
+    """A browser profile with a 400% zoom saved for `host`, as a Browserbase profile can have."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    os.makedirs(os.path.join(folder.name, "Default"))
+    saved = {"last_modified": "13380000000000000", "zoom_level": math.log(4) / math.log(1.2)}
+    with open(os.path.join(folder.name, "Default", "Preferences"), "w") as preferences:
+        json.dump({"partition": {"per_host_zoom_levels": {"x": {host: saved}}}}, preferences)
+    return folder.name
+
+
+def saved_zooms(profile):
+    with open(os.path.join(profile, "Default", "Preferences")) as preferences:
+        return json.load(preferences)["partition"]["per_host_zoom_levels"].get("x", {})
+
+
+LOOKS_LIKE_A_PHONE = "() => 'orientation' in window"  # What Chrome's phone-style override adds to pages.
+
+
 class SavedZoomBrowserTests(unittest.IsolatedAsyncioTestCase):
     """A zoom level saved for tiktok.com in the browser profile, as in a Browserbase profile."""
 
@@ -245,19 +264,15 @@ class SavedZoomBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.waits = patch("modules.tiktok.PAUSE_SCALE", 0.05)
         self.waits.start()
         self.addCleanup(self.waits.stop)
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        os.makedirs(os.path.join(folder.name, "Default"))
-        saved = {"last_modified": "13380000000000000", "zoom_level": math.log(4) / math.log(1.2)}  # 400%
-        with open(os.path.join(folder.name, "Default", "Preferences"), "w") as preferences:
-            json.dump({"partition": {"per_host_zoom_levels": {"x": {"www.tiktok.com": saved}}}}, preferences)
+        self.profile = zoomed_profile(self, "www.tiktok.com")
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
         try:
-            # Full Chromium, like Browserbase: the headless shell has no saved zoom levels. It also
-            # connects ahead to sites it is about to open, so a dead proxy keeps it off the network.
+            # Full Chromium, like Browserbase: the headless shell has no saved zoom levels or settings
+            # pages. It also connects ahead to sites it is about to open, so a dead proxy keeps it off
+            # the network.
             self.context = await self.playwright.chromium.launch_persistent_context(
-                folder.name, channel="chromium", headless=True, no_viewport=True, args=["--window-size=1280,800"],
+                self.profile, channel="chromium", headless=True, no_viewport=True, args=["--window-size=1280,800"],
                 proxy={"server": "http://127.0.0.1:9"})
         except Error:
             self.skipTest("Full Chromium is not installed for Playwright")
@@ -270,15 +285,47 @@ class SavedZoomBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(await self.page.evaluate("innerWidth"), 400)  # Zoomed: a sliver of the window.
         self.assertFalse(await self.page.evaluate(FIELD_SHOWN))
         self.assertTrue(await tiktok.undo_saved_zoom(self.page))
+        self.assertEqual(self.page.url, "https://www.tiktok.com/login/phone-or-email/email")
         self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
         self.assertTrue(await self.page.evaluate(FIELD_SHOWN))
         await self.page.goto("https://www.tiktok.com/login/qrcode")
         self.assertEqual(await self.page.evaluate("innerWidth"), 1280)  # It lasts across pages.
+        self.assertFalse(await self.page.evaluate(LOOKS_LIKE_A_PHONE))  # Removed, not overridden.
         self.assertFalse(await tiktok.undo_saved_zoom(self.page))
+        await self.context.close()  # Chrome writes the profile as it closes, and Browserbase then keeps it.
+        self.assertEqual(saved_zooms(self.profile), {})
 
     async def test_collection_pages_get_the_whole_window_too(self):
         await tiktok._goto(self.page, tiktok.search_url("boycott"), tiktok.PageData())
         self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
+        # A phone-style override would show on the pages opened after it.
+        await tiktok._goto(self.page, tiktok.search_url("protest"), tiktok.PageData())
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
+        self.assertFalse(await self.page.evaluate(LOOKS_LIKE_A_PHONE))
+
+    async def test_clicks_from_the_live_window_reach_the_fields(self):
+        # The live window sends clicks through remote control, in the page's own pixels.
+        await self.page.goto("https://www.tiktok.com/login/phone-or-email/email")
+        self.assertTrue(await tiktok.undo_saved_zoom(self.page))
+        x, y = await self.page.evaluate("""() => {
+          const box = document.querySelector('input[name=username]').getBoundingClientRect();
+          return [box.x + box.width / 2, box.y + box.height / 2];
+        }""")
+        remote_control = await self.context.new_cdp_session(self.page)
+        for kind in ("mousePressed", "mouseReleased"):
+            await remote_control.send("Input.dispatchMouseEvent",
+                                      {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        self.assertEqual(await self.page.evaluate("document.activeElement.name"), "username")
+
+    async def test_a_zoom_the_settings_page_cannot_remove_is_left_as_it_is(self):
+        # As if the remote browser would not open Chrome's settings page.
+        with patch.object(tiktok, "SAVED_ZOOMS_PAGE", "chrome://no-such-page/"):
+            await self.page.goto("https://www.tiktok.com/login/qrcode")
+            self.assertFalse(await tiktok.undo_saved_zoom(self.page))
+        self.assertEqual(self.page.url, "https://www.tiktok.com/login/qrcode")
+        self.assertLess(await self.page.evaluate("innerWidth"), 400)  # Still zoomed, but clicks still land.
+        await self.page.goto("https://www.tiktok.com/login/phone-or-email/email")
+        self.assertFalse(await self.page.evaluate(LOOKS_LIKE_A_PHONE))
 
 
 # TikTok's "Verify it's really you" step, with each way a page can freeze the live window:
@@ -297,7 +344,8 @@ class SignInWindowBrowserTests(unittest.IsolatedAsyncioTestCase):
     """The sign-in window's own code in full Chromium, which shows Chrome's windows like Browserbase does.
 
     The pages come from a local server: Chrome only runs passkey requests on pages it fully trusts,
-    such as localhost, and refuses them at once on pages a test answers for TikTok.
+    such as localhost, and refuses them at once on pages a test answers for TikTok. The profile starts
+    with the pages zoomed to 400%, which the window removes before anything else.
     """
 
     async def asyncSetUp(self):
@@ -327,14 +375,15 @@ class SignInWindowBrowserTests(unittest.IsolatedAsyncioTestCase):
         site = f"http://localhost:{server.server_address[1]}"
         self.playwright = await async_playwright().start()
         self.addAsyncCleanup(self.playwright.stop)
+        self.profile = zoomed_profile(self, "localhost")
         try:
             # A dead proxy for everything but the local pages, so nothing can reach the internet.
-            browser = await self.playwright.chromium.launch(
-                channel="chromium", headless=True, proxy={"server": "http://127.0.0.1:9", "bypass": "localhost"})
+            self.context = await self.playwright.chromium.launch_persistent_context(
+                self.profile, channel="chromium", headless=True, no_viewport=True, args=["--window-size=1280,800"],
+                proxy={"server": "http://127.0.0.1:9", "bypass": "localhost"})
         except Error:
             self.skipTest("Full Chromium is not installed for Playwright")
-        self.addAsyncCleanup(browser.close)
-        self.context = await browser.new_context()
+        self.addAsyncCleanup(self.context.close)
 
         @asynccontextmanager
         async def browserbase(playwright, email, *, timeout_seconds, outcome=None, on_ready=None):
@@ -375,6 +424,16 @@ class SignInWindowBrowserTests(unittest.IsolatedAsyncioTestCase):
         while self.job.show:
             await asyncio.sleep(0.05)
         await self.page.wait_for_selector("#email")
+
+    async def test_window_removes_a_saved_zoom_so_clicks_land_where_aimed(self):
+        # Removed on Chrome's settings page, with the app-link guard running there too, and then the
+        # form opened again at the full window size.
+        self.assertTrue(self.page.url.endswith("/login/phone-or-email/email"))
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
+        await self.reopen()  # A phone-style override would show on the pages opened after it.
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
+        self.assertFalse(await self.page.evaluate(LOOKS_LIKE_A_PHONE))
+        self.assertTrue(await self.email_takes_clicks())
 
     async def test_app_links_and_passkeys_leave_the_page_usable(self):
         self.assertTrue(await self.email_takes_clicks())
