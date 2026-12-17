@@ -43,6 +43,8 @@ SHORT_HOSTS = {"vm.tiktok.com", "vt.tiktok.com"}
 SIGNED_IN_COOKIES = {"sessionid", "sessionid_ss", "sid_tt"}
 # Chrome blocks these in the browser itself, so no request waits on this server.
 BLOCKED_MEDIA = ["*/video/tos/*", "*mime_type=video*", "*.mp4*", "*.m4s*", "*.m3u8*"]
+# The remote browser's window: desktop-sized, so TikTok's pages have room for their sign-in fields.
+VIEWPORT = {"width": 1280, "height": 800}
 _HANDLE = re.compile(r"[A-Za-z0-9._]{1,24}")
 _CODE = re.compile(r"[A-Za-z0-9]{5,20}")
 _ID = re.compile(r"\d{6,25}")
@@ -445,6 +447,27 @@ async def _pass_checks(page: Any, *, seconds: float | None = None) -> None:
         await _pause(page, 1300, 1700)
 
 
+async def undo_saved_zoom(page: Any) -> bool:
+    """Give the page the whole window again if a zoom level saved in the browser profile shrank it.
+
+    Chrome remembers a zoom level for each site, and Browserbase profiles keep it between sessions.
+    Zoomed in far enough, TikTok lays its pages out in a sliver of the window and its sign-in fields
+    disappear. Remote control cannot reset a saved zoom, but Chrome ignores it while a mobile-style
+    window override is set, so the page is laid out at the full window size again.
+    """
+    try:
+        width = await page.evaluate("() => window.innerWidth")
+        if not 0 < width < VIEWPORT["width"] * 0.9:
+            return False
+        cdp = await page.context.new_cdp_session(page)
+        # deviceScaleFactor 0 keeps the browser's own pixel density. The override lasts across navigations.
+        await cdp.send("Emulation.setDeviceMetricsOverride", {**VIEWPORT, "deviceScaleFactor": 0, "mobile": True})
+    except Exception:
+        return False
+    log.info("A saved zoom level shrank the TikTok page; laying it out at the full window size")
+    return True
+
+
 async def _goto(page: Any, url: str, data: PageData) -> None:
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
@@ -452,6 +475,7 @@ async def _goto(page: Any, url: str, data: PageData) -> None:
         # A slow page can still hold its data; a page that never opened cannot.
         if not urlsplit(page.url).hostname:
             raise
+    await undo_saved_zoom(page)
     await _pause(page, 1800, 2800)
     await _pass_checks(page)
     await _read_embedded(page, data)
