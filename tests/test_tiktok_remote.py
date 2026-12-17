@@ -153,7 +153,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.bb.sessions.update = AsyncMock()
         sdk = MagicMock(__aenter__=AsyncMock(return_value=self.bb), __aexit__=AsyncMock(return_value=False))
         patch("modules.tiktok_remote.AsyncBrowserbase", return_value=sdk).start()
-        self.context = MagicMock(new_page=AsyncMock(), cookies=AsyncMock(return_value=[]))
+        self.context = MagicMock(new_page=AsyncMock(), cookies=AsyncMock(return_value=[]), add_init_script=AsyncMock())
         self.browser = MagicMock(contexts=[self.context], close=AsyncMock())
         self.browser.is_connected.return_value = True
         self.context.browser = self.browser
@@ -200,13 +200,26 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         page.layout_width = width
         page.evaluate = AsyncMock(side_effect=lambda script, *args: page.layout_width if "innerWidth" in script
                                   else None)
-        page.cdp = MagicMock(send=AsyncMock())
+
+        async def send(method, params=None):
+            if method == "Emulation.setDeviceMetricsOverride":
+                page.layout_width = params["width"]  # Chrome then lays the page out at the full window size.
+
+        page.cdp = MagicMock(send=AsyncMock(side_effect=send))
         page.context.new_cdp_session = AsyncMock(return_value=page.cdp)
         return page
 
     @staticmethod
     def scrolls(page):
         return sum("scrollIntoView" in call.args[0] for call in page.evaluate.await_args_list)
+
+    @staticmethod
+    def sent(page, method):
+        return [call.args[1] for call in page.cdp.send.await_args_list if call.args[0] == method]
+
+    @staticmethod
+    def opened(page):
+        return [call.args[0] for call in page.goto.await_args_list]
 
     def start_sign_in(self, page_cookies):
         self.page = self.fake_page()
@@ -275,26 +288,33 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(remote._sign_in("editor@example.com", job))
         await self.wait_for_window(job)
         # tiktok.com/login only lists sign-in methods; the email page has the fields, scrolled into view.
-        self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
+        email, qrcode = "https://www.tiktok.com/login/phone-or-email/email", "https://www.tiktok.com/login/qrcode"
+        self.assertEqual(self.opened(self.page), ["about:blank", email])
         self.assertEqual(self.scrolls(self.page), 1)
-        self.page.cdp.send.assert_not_awaited()  # A page laid out at full width is left alone.
+        self.assertEqual(self.sent(self.page, "Emulation.setDeviceMetricsOverride"), [])  # Full width: left alone.
+        # Every TikTok page in the window stops app links, and passkey requests open no Chrome window.
+        self.context.add_init_script.assert_awaited_once_with(remote._APP_LINK_GUARD)
+        self.assertEqual(self.sent(self.page, "WebAuthn.enable"), [{"enableUI": False}])
         job.show = "qrcode"
         while job.show:
             await asyncio.sleep(0)
         await asyncio.sleep(0)
-        self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/qrcode")
+        # Each page opens through a blank page, which closes any window Chrome left over the page.
+        self.assertEqual(self.opened(self.page), ["about:blank", email, "about:blank", qrcode])
         self.assertEqual(self.scrolls(self.page), 1)  # The QR code page has no fields.
         job.show = "https://evil.example/"  # Only the listed TikTok pages can be opened.
         while job.show:
             await asyncio.sleep(0)
-        self.assertEqual(self.page.goto.await_count, 2)
+        self.assertEqual(self.page.goto.await_count, 4)
         self.page.is_closed.return_value = True  # The person closed the tab: open the page in a new one.
         replacement = self.fake_page()
         self.context.new_page = AsyncMock(return_value=replacement)
         job.show = "email"
-        while not replacement.goto.await_count:
+        while len(self.opened(replacement)) < 2:
             await asyncio.sleep(0)
-        self.assertEqual(replacement.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
+        self.assertEqual(self.opened(replacement), ["about:blank", email])
+        self.assertEqual(self.sent(replacement, "WebAuthn.enable"), [{"enableUI": False}])
+        self.assertEqual(len(self.sent(self.page, "WebAuthn.enable")), 1)
         job.cancel.set()
         await asyncio.wait_for(task, 2)
 
@@ -304,9 +324,8 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.page.layout_width = 320  # TikTok zoomed to 400% in the saved profile.
         task = asyncio.create_task(remote._sign_in("editor@example.com", job))
         await self.wait_for_window(job)
-        override = ("Emulation.setDeviceMetricsOverride",
-                    {"width": 1280, "height": 800, "deviceScaleFactor": 0, "mobile": True})
-        self.assertEqual(self.page.cdp.send.await_args_list[0].args, override)
+        self.assertEqual(self.sent(self.page, "Emulation.setDeviceMetricsOverride"),
+                         [{"width": 1280, "height": 800, "deviceScaleFactor": 0, "mobile": True}])
         job.cancel.set()
         await asyncio.wait_for(task, 2)
 
@@ -315,11 +334,10 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         job = self.start_sign_in(lambda urls: [])
         task = asyncio.create_task(remote._sign_in("editor@example.com", job))
         await self.wait_for_window(job)
-        self.page.cdp.send.assert_not_awaited()
-        self.page.layout_width = 426  # Zooming inside the live window zoomed TikTok to 300%.
-        while not self.page.cdp.send.await_count:
+        self.assertEqual(self.sent(self.page, "Emulation.setDeviceMetricsOverride"), [])
+        self.page.layout_width = 426  # TikTok's zoom changed to 300% while the window was open.
+        while not self.sent(self.page, "Emulation.setDeviceMetricsOverride"):
             await asyncio.sleep(0)
-        self.assertEqual(self.page.cdp.send.await_args.args[0], "Emulation.setDeviceMetricsOverride")
         job.cancel.set()
         await asyncio.wait_for(task, 2)
 
