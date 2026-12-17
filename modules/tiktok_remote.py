@@ -37,6 +37,12 @@ SIGN_IN_MINUTES = SIGN_IN_SECONDS // 60
 CHECK_SECONDS = 2  # How often the window looks for a finished TikTok sign-in.
 SETTLE_SECONDS = 2  # Wait for sign-in redirects to finish before saving.
 CLOSE_SECONDS = 10
+# The live window has no address bar, so the person switches between these with buttons.
+# tiktok.com/login only lists sign-in methods; the email page has the username and password fields.
+SIGN_IN_PAGES = {
+    "email": "https://www.tiktok.com/login/phone-or-email/email",
+    "qrcode": "https://www.tiktok.com/login/qrcode",
+}
 _OFF = {"off", "false", "0", "no", "none"}
 _ON = {"", "on", "true", "1", "yes", "auto"}
 _jobs: dict[tuple[str, str], "SignInJob"] = {}
@@ -254,6 +260,7 @@ class SignInJob:
     signed_in: bool = False
     timed_out: bool = False
     closes_at: float = 0  # Wall-clock time the window closes by itself.
+    show: str = ""  # A SIGN_IN_PAGES key the person asked the window to open.
     finish: threading.Event = field(default_factory=threading.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
     finished_at: float = 0
@@ -285,10 +292,18 @@ async def _sign_in(email: str, job: SignInJob) -> None:
         async with remote_tiktok_context(playwright, email, timeout_seconds=SIGN_IN_SECONDS + 30, outcome=outcome,
                                          on_ready=lambda url: setattr(job, "live_url", url)) as context:
             page = context.pages[0] if context.pages else await context.new_page()
-            try:
-                await page.goto("https://www.tiktok.com/login", wait_until="domcontentloaded", timeout=30_000)
-            except BrowserError:
-                pass  # The person can finish a slow page load in the live window.
+
+            async def show(url: str) -> None:
+                nonlocal page
+                if page.is_closed():
+                    pages = [candidate for candidate in context.pages if not candidate.is_closed()]
+                    page = pages[0] if pages else await context.new_page()
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                except BrowserError:
+                    pass  # The person can finish a slow page load in the live window.
+
+            await show(SIGN_IN_PAGES["email"])
             # A profile that is already signed in opened the window for a puzzle or another account,
             # so only a new sign-in saves and closes the window by itself.
             watch = not await tiktok_signed_in(context)
@@ -301,6 +316,10 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                     break  # Closing is not a failure: the profile keeps any puzzle or sign-in finished so far.
                 if not context.browser.is_connected():
                     raise TikTokError("The TikTok sign-in window disconnected. Open it again to continue.")
+                if job.show:
+                    requested, job.show = job.show, ""
+                    if requested in SIGN_IN_PAGES:
+                        await show(SIGN_IN_PAGES[requested])
                 asked = job.finish.is_set()
                 if asked or (watch and time.monotonic() >= next_check):
                     if asked:

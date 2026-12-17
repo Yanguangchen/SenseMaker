@@ -192,7 +192,8 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
     def start_sign_in(self, page_cookies):
-        self.context.pages = [MagicMock(goto=AsyncMock())]
+        self.page = MagicMock(goto=AsyncMock(), is_closed=MagicMock(return_value=False))
+        self.context.pages = [self.page]
         self.context.cookies.side_effect = page_cookies
         sdk = MagicMock(__aenter__=AsyncMock(return_value=self.playwright), __aexit__=AsyncMock(return_value=False))
         patch("playwright.async_api.async_playwright", return_value=sdk).start()
@@ -251,6 +252,31 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         self.assertTrue(job.signed_in)
         self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+
+    async def test_window_opens_the_sign_in_form_and_switches_pages_on_request(self):
+        job = self.start_sign_in(lambda urls: [])
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        # tiktok.com/login only lists sign-in methods; the email page has the fields.
+        self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
+        job.show = "qrcode"
+        while job.show:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/qrcode")
+        job.show = "https://evil.example/"  # Only the listed TikTok pages can be opened.
+        while job.show:
+            await asyncio.sleep(0)
+        self.assertEqual(self.page.goto.await_count, 2)
+        self.page.is_closed.return_value = True  # The person closed the tab: open the page in a new one.
+        replacement = MagicMock(goto=AsyncMock())
+        self.context.new_page = AsyncMock(return_value=replacement)
+        job.show = "email"
+        while not replacement.goto.await_count:
+            await asyncio.sleep(0)
+        self.assertEqual(replacement.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
+        job.cancel.set()
+        await asyncio.wait_for(task, 2)
 
     async def test_closing_the_window_keeps_the_profile_without_an_error(self):
         job = self.start_sign_in(lambda urls: [])
