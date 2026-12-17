@@ -2592,15 +2592,26 @@ def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
             job.cancel.set()
         return
     import streamlit.components.v1 as components
-    st.info("Sign in to TikTok below. Your sign-in saves by itself once TikTok confirms it. "
-            "To finish only a puzzle, solve it, then click **Close window**.")
+    st.info("Sign in to TikTok below with your email or username and password, or show a QR code to scan with "
+            "the TikTok app. Your sign-in saves by itself once TikTok confirms it. To finish only a puzzle, "
+            "solve it, then click **Close window**.")
     if job.closes_at:
         left = max(0, int(job.closes_at - time.time()))
         st.caption(f"This window closes by itself in {left // 60}:{left % 60:02d}. "
                    "Anything you finished there is kept.")
     if job.notice:
         st.warning(job.notice)
+    email_page, qr_page = st.columns(2)
+    waiting = job.status == "waiting"
+    if email_page.button("Email or username sign-in", key="tiktok_email_page", use_container_width=True,
+                         disabled=not waiting, help="Opens TikTok's sign-in form in the window below."):
+        job.show = "email"
+    if qr_page.button("QR code for the TikTok app", key="tiktok_qr_page", use_container_width=True,
+                      disabled=not waiting, help="Scan it with the TikTok app on your phone; the page shows how."):
+        job.show = "qrcode"
     components.iframe(job.live_url, height=650, scrolling=True)
+    st.caption("The window has no address bar: use the buttons above to go back to a sign-in page. "
+               "If Google, Facebook or Apple sign-in fails here, use email or the QR code instead.")
     st.link_button("Open the TikTok window in a new tab", job.live_url)
     save, close = st.columns(2)
     if save.button("Save TikTok sign-in", key="save_tiktok_sign_in", type="primary", use_container_width=True,

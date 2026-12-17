@@ -211,6 +211,17 @@ class TikTokSignInWindowTests(unittest.TestCase):
         self.assertTrue(any("saves by itself" in message.value for message in app.info))
         self.assertTrue(any("closes by itself in 2:0" in caption.value for caption in app.caption))
 
+    def test_buttons_switch_the_window_between_sign_in_pages(self):
+        self.job.status, self.job.live_url = "waiting", "https://www.browserbase.com/devtools?session=private"
+        app = AppTest.from_string(self.script).run()
+        app.button(key="tiktok_qr_page").click().run()
+        self.assertEqual(self.job.show, "qrcode")
+        app.button(key="tiktok_email_page").click().run()
+        self.assertEqual(self.job.show, "email")
+        self.job.status = "checking"
+        app.run()
+        self.assertTrue(app.button(key="tiktok_email_page").disabled)
+
     def test_window_that_ran_out_of_time_warns_instead_of_failing(self):
         self.job.status, self.job.timed_out = "complete", True
         app = AppTest.from_string(self.script).run()

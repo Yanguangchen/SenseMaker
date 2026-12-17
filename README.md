@@ -505,9 +505,10 @@ Without the key, local runs use this computer's Chromium (tick **Show the browse
 and finish a puzzle by hand); the hosted app requires Browserbase for TikTok.
 
 **Optional TikTok sign-in.** TikTok shows more search results and comments to signed-in visitors.
-**Sign in to TikTok** in step 1 opens a live Browserbase window for up to ten minutes. Sign in there;
-the window saves and closes by itself once TikTok confirms the sign-in (**Save TikTok sign-in** checks
-straight away). The same window is how to finish a verification puzzle by hand: complete it and click
+**Sign in to TikTok** in step 1 opens a live Browserbase window for up to ten minutes, on TikTok's
+email-or-username sign-in form. The window has no address bar, so two buttons above it switch between
+that form and a QR code to scan with the TikTok app. Sign in there; the window saves and closes by itself
+once TikTok confirms the sign-in (**Save TikTok sign-in** checks straight away). The same window is how to finish a verification puzzle by hand: complete it and click
 **Close window**. The profile keeps what you finished either way, including when the window runs out
 of time. **Remove TikTok sign-in** deletes the
 profile at Browserbase. Use a dedicated TikTok account: TikTok can restrict accounts it treats as automated.
