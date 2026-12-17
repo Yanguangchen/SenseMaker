@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "SenseMaker page zoom",
+  "version": "1.0",
+  "description": "Keeps every page in SenseMaker's TikTok sign-in window at 100% zoom.",
+  "background": {"service_worker": "background.js"}
+}

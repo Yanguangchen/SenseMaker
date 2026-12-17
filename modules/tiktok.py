@@ -23,6 +23,7 @@ import random
 import re
 import time
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -45,9 +46,12 @@ SIGNED_IN_COOKIES = {"sessionid", "sessionid_ss", "sid_tt"}
 BLOCKED_MEDIA = ["*/video/tos/*", "*mime_type=video*", "*.mp4*", "*.m4s*", "*.m3u8*"]
 # The remote browser's window: desktop-sized, so TikTok's pages have room for their sign-in fields.
 VIEWPORT = {"width": 1280, "height": 800}
-# Chrome's own list of the zoom levels saved for sites, with a button that removes each one.
+# Chrome's own settings pages: the zoom levels saved for single sites, each with a button that
+# removes it, and the default zoom for every site.
 SAVED_ZOOMS_PAGE = "chrome://settings/content/zoomLevels"
+DEFAULT_ZOOM_PAGE = "chrome://settings/appearance"
 _REMOVE_SAVED_ZOOM = "zoom-levels cr-icon-button.icon-clear"
+_DEFAULT_ZOOM = "settings-appearance-page #zoomLevel"
 _HANDLE = re.compile(r"[A-Za-z0-9._]{1,24}")
 _CODE = re.compile(r"[A-Za-z0-9]{5,20}")
 _ID = re.compile(r"\d{6,25}")
@@ -456,22 +460,46 @@ async def _shrunk(page: Any) -> bool:
     return 0 < width < VIEWPORT["width"] * 0.9
 
 
+async def _stays_shrunk(page: Any) -> bool:
+    """Whether the page is still shrunk a second later: the sign-in window's zoom extension resets
+    a zoom as the page loads."""
+    for _ in range(5):
+        if not await _shrunk(page):
+            return False
+        await asyncio.sleep(0.2)
+    return True
+
+
+async def _open_settings(page: Any, url: str) -> None:
+    """Open one of Chrome's own settings pages in `page`."""
+    failed = asyncio.Event()
+
+    def opened(frame: Any) -> None:
+        if frame == page.main_frame and frame.url.startswith("chrome-error:"):
+            failed.set()
+
+    page.on("framenavigated", opened)
+    try:
+        await page.goto(url, timeout=10_000)
+    except Exception:
+        # Chrome puts an error page there a moment later, even over an earlier one. Let it open now,
+        # or it would cut off the page's way back.
+        try:
+            await asyncio.wait_for(failed.wait(), 3)
+        except Exception:
+            pass
+        raise
+    finally:
+        page.remove_listener("framenavigated", opened)
+
+
 async def forget_saved_zooms(page: Any) -> int:
-    """Remove every zoom level saved in the browser profile, on Chrome's own settings page.
+    """Remove every zoom level saved for a single site, on Chrome's own settings page.
 
     The profile is only used for TikTok, so a zoom saved in it is a mistake. This leaves `page` on the
     settings page and returns how many zoom levels it removed.
     """
-    try:
-        await page.goto(SAVED_ZOOMS_PAGE, timeout=10_000)
-    except Exception:
-        # Chrome puts an error page there a moment later. Let it open now, or it would cut off
-        # the page's way back.
-        try:
-            await page.wait_for_url(lambda url: url.startswith("chrome-error:"), timeout=3_000)
-        except Exception:
-            pass
-        raise
+    await _open_settings(page, SAVED_ZOOMS_PAGE)
     remove = page.locator(_REMOVE_SAVED_ZOOM)
     try:
         await remove.first.wait_for(timeout=5_000)  # The list fills in after the page opens.
@@ -493,44 +521,103 @@ async def forget_saved_zooms(page: Any) -> int:
     return removed
 
 
-async def _remove_saved_zooms_and_reopen(page: Any) -> None:
-    url = page.url
+async def reset_default_zoom(page: Any) -> str:
+    """Set Chrome's default zoom for every site back to 100%, on Chrome's own settings page.
+
+    A default zoom is not listed with the zoom levels saved for single sites. This leaves `page` on
+    the settings page and returns the default zoom it found, as Chrome shows it (such as "300%").
+    """
+    await _open_settings(page, DEFAULT_ZOOM_PAGE)
+    choice = page.locator(_DEFAULT_ZOOM)
+    await choice.wait_for(timeout=5_000)
+    found = await choice.evaluate("select => (select.selectedOptions[0] || {}).textContent || select.value")
+    if await choice.input_value() != "1":  # The option for 100%.
+        await choice.select_option("1")
+    return found.strip()
+
+
+@dataclass
+class ZoomCheck:
+    """What the zoom check found in a page and what it changed."""
+
+    shrunk: bool = False  # A zoom shrank the page's layout.
+    fixed: bool = False  # The page has the whole window again.
+    seen: str = ""  # The page's and the window's sizes, for anyone working out why.
+    steps: list[str] = field(default_factory=list)
+
+    def details(self) -> str:
+        return "; ".join(part for part in (self.seen, *self.steps) if part)
+
+
+def _first_line(error: Exception) -> str:
+    return (str(error).strip().splitlines() or [type(error).__name__])[0][:160]
+
+
+_MEASURE = "() => [innerWidth, innerHeight, outerWidth, outerHeight, devicePixelRatio]"
+
+
+async def _describe(page: Any) -> str:
     try:
-        await forget_saved_zooms(page)
+        width, height, window_width, window_height, ratio = await page.evaluate(_MEASURE)
+        return f"page {width}×{height} in a {window_width}×{window_height} window, pixel ratio {ratio:g}"
     except Exception:
-        pass  # Chrome's settings page may not be available in the remote browser.
+        return ""
+
+
+async def _reset_zooms(page: Any, steps: list[str]) -> None:
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-    except Exception:
-        if urlsplit(page.url).scheme not in {"http", "https"}:
-            raise  # Still on Chrome's own page: nothing more is done to it.
+        steps.append(f"site zooms removed: {await forget_saved_zooms(page)}")
+    except Exception as error:
+        steps.append(f"site zooms not removed ({_first_line(error)})")
+    try:
+        found = await reset_default_zoom(page)
+        steps.append(f"default zoom was {found}" + ("" if found == "100%" else ", set to 100%"))
+    except Exception as error:
+        steps.append(f"default zoom not reset ({_first_line(error)})")
+
+
+async def check_zoom(page: Any) -> ZoomCheck:
+    """Give the page the whole window again if a zoom saved in the browser profile shrank it.
+
+    Chrome remembers a zoom level for each site, and a default zoom for every site, and Browserbase
+    profiles keep both between sessions. Zoomed in far enough, TikTok lays its pages out in a sliver
+    of the window and its sign-in fields disappear. Chrome's remote control has no command that resets
+    a zoom, and key presses sent through it do not either. The sign-in window loads an extension that
+    resets it as the page loads. Without it, the page visits Chrome's settings pages, resets the zoom
+    there and opens again. The profile keeps the change.
+
+    Chrome can instead be told to ignore the zoom with a phone-style window override, but it still
+    scales clicks sent through remote control, as the live window sends them, by the zoom, so they
+    land far from where they were aimed. The override also makes pages look partly like a phone's.
+    A zoom that cannot be reset is therefore left as it is, and the check says what it found.
+    """
+    check = ZoomCheck()
+    try:
+        if urlsplit(page.url).scheme not in {"http", "https"} or not await _stays_shrunk(page):
+            return check
+        check.shrunk = True
+        check.seen = await _describe(page)
+        url = page.url
+        await _reset_zooms(page, check.steps)
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        except Exception:
+            if urlsplit(page.url).scheme not in {"http", "https"}:
+                raise  # Still on Chrome's own page: nothing more is done to it.
+        check.fixed = not await _shrunk(page)
+    except Exception as error:
+        check.steps.append(f"stopped: {_first_line(error)}")
+    if check.fixed:
+        log.info("Reset a zoom saved in the TikTok profile that shrank its pages")
+    elif check.shrunk:
+        log.warning("A zoom saved in the TikTok profile shrinks its pages and could not be reset: %s",
+                    check.details())
+    return check
 
 
 async def undo_saved_zoom(page: Any) -> bool:
-    """Give the page the whole window again if a zoom level saved in the browser profile shrank it.
-
-    Chrome remembers a zoom level for each site, and Browserbase profiles keep it between sessions.
-    Zoomed in far enough, TikTok lays its pages out in a sliver of the window and its sign-in fields
-    disappear. Chrome's remote control has no command that resets a saved zoom, so the page visits
-    Chrome's settings page, removes the saved zoom levels there and opens again. The profile keeps
-    the change.
-
-    Chrome can instead be told to ignore the zoom with a phone-style window override, but it still
-    scales clicks sent through remote control, as the live window sends them, by the saved zoom, so
-    they land far from where they were aimed. The override also makes pages look partly like a
-    phone's. A zoom that cannot be removed is therefore left as it is.
-    """
-    try:
-        if not await _shrunk(page) or urlsplit(page.url).scheme not in {"http", "https"}:
-            return False
-        await _remove_saved_zooms_and_reopen(page)
-        if await _shrunk(page):
-            log.warning("A zoom level saved in the TikTok profile shrank its pages and could not be removed")
-            return False
-    except Exception:
-        return False
-    log.info("Removed a saved zoom level that shrank TikTok's pages")
-    return True
+    """check_zoom, for callers that only need to know whether the page has the whole window now."""
+    return (await check_zoom(page)).fixed
 
 
 async def _goto(page: Any, url: str, data: PageData) -> None:

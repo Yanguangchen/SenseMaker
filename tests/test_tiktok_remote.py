@@ -1,17 +1,21 @@
 """TikTok's private Browserbase profiles: session settings, locking, sign-in and removal."""
 
 import asyncio
+import io
+import json
 import threading
 import time
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from browserbase import APIStatusError, NotFoundError
 
+from modules import tiktok
 from modules import tiktok_remote as remote
-from modules.tiktok import SAVED_ZOOMS_PAGE, TikTokError
+from modules.tiktok import DEFAULT_ZOOM_PAGE, SAVED_ZOOMS_PAGE, TikTokError
 
 
 def settings(values):
@@ -127,6 +131,36 @@ class ProfileTests(unittest.TestCase):
         remote.forget_tiktok_profile("editor@example.com")  # Already gone at Browserbase.
         self.assertEqual(self.ref.delete.call_count, 2)
 
+    def test_profile_with_a_zoom_the_window_could_not_undo_is_replaced_once_closed(self):
+        self.record = {"context_id": "zoomed-profile", "lease": "mine", "signed_in": False}
+        self.transaction.update.reset_mock()
+        remote._release("editor@example.com", "mine", {"signed_in": False, "replace_profile": True})
+        updates = self.transaction.update.call_args.args[1]
+        self.assertEqual((updates["context_id"], updates["signed_in"], updates["lease"]), ("", False, ""))
+        self.bb.contexts.delete.assert_called_once_with("zoomed-profile")
+
+    def test_a_signed_in_unknown_or_stale_profile_is_never_replaced(self):
+        self.record = {"context_id": "profile", "lease": "mine", "signed_in": False}
+        for lease, outcome in (("mine", {"signed_in": True, "replace_profile": True}),
+                               ("mine", {"replace_profile": True}),  # The window failed before checking.
+                               ("stale", {"signed_in": False, "replace_profile": True}),
+                               ("mine", {"signed_in": False, "replace_profile": False})):
+            with self.subTest(lease=lease, outcome=outcome):
+                self.transaction.update.reset_mock()
+                remote._release("editor@example.com", lease, outcome)
+                if self.transaction.update.called:
+                    self.assertNotIn("context_id", self.transaction.update.call_args.args[1])
+        self.bb.contexts.delete.assert_not_called()
+
+    def test_profile_deleted_at_browserbase_still_unlocks(self):
+        self.record = {"context_id": "zoomed-profile", "lease": "mine", "signed_in": False}
+        for error in (provider_error(404), provider_error(500)):
+            with self.subTest(status=error.status_code):
+                self.bb.contexts.delete.side_effect = error
+                self.transaction.update.reset_mock()
+                remote._release("editor@example.com", "mine", {"signed_in": False, "replace_profile": True})
+                self.assertEqual(self.transaction.update.call_args.args[1]["context_id"], "")
+
     def test_status_reads_the_saved_profile(self):
         self.record = {"context_id": "p", "signed_in": True, "busy_until": 0}
         self.assertEqual(remote.tiktok_sign_in_status("editor@example.com"), {"signed_in": True, "busy": False})
@@ -151,6 +185,8 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.bb.sessions.debug = AsyncMock(return_value=SimpleNamespace(
             debugger_fullscreen_url="https://www.browserbase.com/devtools?session=private"))
         self.bb.sessions.update = AsyncMock()
+        self.bb.extensions.create = AsyncMock(return_value=SimpleNamespace(id="zoom-extension"))
+        self.bb.extensions.delete = AsyncMock()
         sdk = MagicMock(__aenter__=AsyncMock(return_value=self.bb), __aexit__=AsyncMock(return_value=False))
         patch("modules.tiktok_remote.AsyncBrowserbase", return_value=sdk).start()
         self.context = MagicMock(new_page=AsyncMock(), cookies=AsyncMock(return_value=[]), add_init_script=AsyncMock())
@@ -186,6 +222,70 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bb.sessions.update.await_count, 2)
         self.assertEqual(self.release.call_count, 2)
 
+    def extension_files(self):
+        upload = self.bb.extensions.create.await_args.kwargs["file"]
+        self.assertEqual((upload[0], upload[2]), ("sensemaker-page-zoom.zip", "application/zip"))
+        with zipfile.ZipFile(io.BytesIO(upload[1])) as archive:
+            return {name: archive.read(name).decode() for name in archive.namelist()}
+
+    async def test_sign_in_sessions_load_the_zoom_extension_and_remove_it_afterwards(self):
+        outcome = {}
+        async with remote.remote_tiktok_context(self.playwright, "editor@example.com", timeout_seconds=60,
+                                                outcome=outcome, zoom_extension=True):
+            self.bb.extensions.delete.assert_not_awaited()
+        files = self.extension_files()
+        manifest = json.loads(files["manifest.json"])
+        self.assertEqual((manifest["manifest_version"], manifest["background"]),
+                         (3, {"service_worker": "background.js"}))
+        self.assertIn("chrome.tabs.setZoom(tabId, 1)", files["background.js"])
+        kwargs = self.bb.sessions.create.call_args.kwargs
+        self.assertEqual(kwargs["extension_id"], "zoom-extension")
+        self.assertEqual(kwargs["browser_settings"]["context"], {"id": "private-profile", "persist": True})
+        self.assertEqual(outcome["zoom_extension"], "in the session")
+        self.bb.extensions.delete.assert_awaited_once_with("zoom-extension")
+        self.bb.sessions.update.assert_awaited_once_with("remote-session", status="REQUEST_RELEASE")
+
+    async def test_collection_sessions_load_no_extension(self):
+        async with remote.remote_tiktok_context(self.playwright, "editor@example.com", timeout_seconds=60):
+            pass
+        self.bb.extensions.create.assert_not_awaited()
+        self.assertNotIn("extension_id", self.bb.sessions.create.call_args.kwargs)
+
+    async def test_window_opens_without_the_extension_when_browserbase_does_not_take_it(self):
+        for stage in ("upload", "session"):
+            with self.subTest(stage):
+                self.bb.extensions.create.reset_mock(side_effect=True)
+                self.bb.extensions.delete.reset_mock()
+                self.bb.sessions.create.reset_mock()
+                session = self.bb.sessions.create.return_value
+                if stage == "upload":
+                    self.bb.extensions.create.side_effect = provider_error(403)
+                else:
+                    self.bb.sessions.create.side_effect = [provider_error(400), session]
+                outcome = {}
+                async with remote.remote_tiktok_context(self.playwright, "editor@example.com", timeout_seconds=60,
+                                                        outcome=outcome, zoom_extension=True) as context:
+                    self.assertIs(context, self.context)
+                self.bb.sessions.create.side_effect = None
+                self.assertNotIn("extension_id", self.bb.sessions.create.call_args.kwargs)
+                if stage == "upload":
+                    self.assertEqual(outcome["zoom_extension"], "not uploaded (status 403)")
+                    self.bb.extensions.delete.assert_not_awaited()
+                else:
+                    self.assertEqual(self.bb.sessions.create.await_count, 2)
+                    self.assertEqual(outcome["zoom_extension"], "refused (status 400)")
+                    self.bb.extensions.delete.assert_awaited_once_with("zoom-extension")
+
+    async def test_usage_limit_is_not_retried_without_the_extension(self):
+        self.bb.sessions.create.side_effect = provider_error(429)
+        with self.assertRaisesRegex(TikTokError, "usage or concurrency limit"):
+            async with remote.remote_tiktok_context(self.playwright, "editor@example.com", timeout_seconds=60,
+                                                    zoom_extension=True):
+                self.fail("No session started")
+        self.bb.sessions.create.assert_awaited_once()
+        self.bb.extensions.delete.assert_awaited_once_with("zoom-extension")
+        self.release.assert_called_once()
+
     async def test_live_window_link_must_be_a_browserbase_page(self):
         self.bb.sessions.debug.return_value = SimpleNamespace(debugger_fullscreen_url="https://evil.example/")
         with self.assertRaisesRegex(TikTokError, "could not be opened"):
@@ -202,9 +302,13 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         async def goto(url, **options):
             page.url = url
 
+        def evaluate(script, *args):
+            if script == tiktok._MEASURE:
+                return [page.layout_width, page.layout_width * 5 // 8, 1280, 800, 1280 / page.layout_width]
+            return page.layout_width if "innerWidth" in script else None
+
         page.goto = AsyncMock(side_effect=goto)
-        page.evaluate = AsyncMock(side_effect=lambda script, *args: page.layout_width if "innerWidth" in script
-                                  else None)
+        page.evaluate = AsyncMock(side_effect=evaluate)
 
         async def send(method, params=None):
             if method == "Emulation.setDeviceMetricsOverride":
@@ -216,14 +320,23 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def settings_page(removes=True):
-        """Chrome's settings page in the remote browser, where the window removes a saved zoom."""
+        """Chrome's settings pages in the remote browser, where the window removes a saved zoom."""
         async def forget(page):
             await page.goto(SAVED_ZOOMS_PAGE)
             if removes:
                 page.layout_width = 1280  # Chrome lays open pages out at the full window size again.
             return int(removes)
 
+        async def reset(page):
+            await page.goto(DEFAULT_ZOOM_PAGE)
+            return "100%"
+
+        patch("modules.tiktok.reset_default_zoom", AsyncMock(side_effect=reset)).start()
         return patch("modules.tiktok.forget_saved_zooms", AsyncMock(side_effect=forget)).start()
+
+    def released(self):
+        """What the window reported when it unlocked the profile."""
+        return self.release.call_args.args[2]
 
     @staticmethod
     def scrolls(page):
@@ -268,7 +381,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         self.assertTrue(job.signed_in)
         self.assertFalse(job.timed_out)
-        self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+        self.assertEqual(self.released()["signed_in"], True)
 
     async def test_save_button_says_when_tiktok_has_not_confirmed_sign_in(self):
         patch.object(remote, "CHECK_SECONDS", 10_000).start()
@@ -284,7 +397,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         job.finish.set()
         await asyncio.wait_for(task, 2)
         self.assertTrue(job.signed_in)
-        self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+        self.assertEqual(self.released()["signed_in"], True)
 
     async def test_signed_in_profile_stays_open_to_finish_a_puzzle(self):
         patch.object(remote, "CHECK_SECONDS", 0).start()
@@ -297,7 +410,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         job.cancel.set()
         await asyncio.wait_for(task, 2)
         self.assertTrue(job.signed_in)
-        self.assertEqual(self.release.call_args.args[2], {"signed_in": True})
+        self.assertEqual(self.released()["signed_in"], True)
 
     async def test_window_opens_the_sign_in_form_and_switches_pages_on_request(self):
         job = self.start_sign_in(lambda urls: [])
@@ -344,13 +457,16 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         # The saved zoom is removed on Chrome's settings page and the form opens again at full size,
         # without the phone-style override, which made the live window's clicks miss.
         email = remote.SIGN_IN_PAGES["email"]
-        self.assertEqual(self.opened(self.page), ["about:blank", email, SAVED_ZOOMS_PAGE, email])
+        self.assertEqual(self.opened(self.page), ["about:blank", email, SAVED_ZOOMS_PAGE, DEFAULT_ZOOM_PAGE, email])
         self.assertEqual(self.sent(self.page, "Emulation.setDeviceMetricsOverride"), [])
         self.assertEqual(self.scrolls(self.page), 1)
+        self.assertEqual(job.notice, "")
         job.cancel.set()
         await asyncio.wait_for(task, 2)
+        self.assertFalse(job.fresh_profile)
+        self.assertNotIn("replace_profile", self.released())
 
-    async def test_zoom_the_settings_page_cannot_remove_is_left_as_it_is(self):
+    async def test_zoom_the_window_cannot_undo_is_described_and_the_profile_replaced(self):
         patch.object(remote, "CHECK_SECONDS", 0).start()
         self.settings_page(removes=False)
         job = self.start_sign_in(lambda urls: [])
@@ -358,11 +474,50 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(remote._sign_in("editor@example.com", job))
         await self.wait_for_window(job)
         email = remote.SIGN_IN_PAGES["email"]
-        self.assertEqual(self.opened(self.page), ["about:blank", email, SAVED_ZOOMS_PAGE, email])
+        self.assertEqual(self.opened(self.page), ["about:blank", email, SAVED_ZOOMS_PAGE, DEFAULT_ZOOM_PAGE, email])
         # A phone-style override would make every click from the live window land in the wrong place.
         self.assertEqual(self.sent(self.page, "Emulation.setDeviceMetricsOverride"), [])
+        # The window says what it found, so whoever looks after SenseMaker can tell why.
+        self.assertIn("could not undo it", job.notice)
+        self.assertIn("**Close window**", job.notice)
+        self.assertIn("new TikTok browser profile", job.notice)
+        self.assertIn("`page 320×200 in a 1280×800 window, pixel ratio 4; zoom extension: in the session; "
+                      "site zooms removed: 0; default zoom was 100%`", job.notice)
         job.cancel.set()
         await asyncio.wait_for(task, 2)
+        # The zoom may be kept in the profile, which is not signed in: it is replaced when the window closes.
+        self.assertTrue(job.fresh_profile)
+        self.assertEqual((self.released()["replace_profile"], self.released()["signed_in"]), (True, False))
+
+    async def test_signed_in_profile_with_a_zoom_is_kept(self):
+        patch.object(remote, "CHECK_SECONDS", 0).start()
+        self.settings_page(removes=False)
+        job = self.start_sign_in(self.signed_in_when([True]))
+        self.page.layout_width = 320
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        self.assertIn("could not undo it", job.notice)
+        self.assertNotIn("new TikTok browser profile", job.notice)
+        job.cancel.set()
+        await asyncio.wait_for(task, 2)
+        self.assertFalse(job.fresh_profile)
+        self.assertFalse(self.released()["replace_profile"])
+
+    async def test_a_page_at_full_width_later_clears_the_zoom_notice(self):
+        self.settings_page(removes=False)
+        job = self.start_sign_in(lambda urls: [])
+        self.page.layout_width = 320
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        self.assertIn("could not undo it", job.notice)
+        self.page.layout_width = 1280  # Undone some other way, such as by the zoom extension.
+        job.show = "qrcode"
+        while job.show or job.notice:
+            await asyncio.sleep(0)
+        job.cancel.set()
+        await asyncio.wait_for(task, 2)
+        self.assertFalse(job.fresh_profile)
+        self.assertNotIn("replace_profile", self.released())
 
     async def test_zoom_changed_while_the_window_is_open_is_left_alone(self):
         patch.object(remote, "CHECK_SECONDS", 0).start()
@@ -388,7 +543,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         self.assertFalse(job.signed_in)
         self.assertFalse(job.timed_out)
-        self.assertEqual(self.release.call_args.args[2], {"signed_in": False})
+        self.assertEqual(self.released()["signed_in"], False)
 
     async def test_running_out_of_time_keeps_the_profile_and_any_sign_in(self):
         patch.object(remote, "SIGN_IN_SECONDS", 0).start()
@@ -399,7 +554,7 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(job.timed_out)
                 self.assertEqual(job.signed_in, signed_in)
                 self.assertEqual(job.status, "saving")
-                self.assertEqual(self.release.call_args.args[2], {"signed_in": signed_in})
+                self.assertEqual(self.released()["signed_in"], signed_in)
 
 
 class SignInJobTests(unittest.TestCase):
