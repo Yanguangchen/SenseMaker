@@ -194,9 +194,19 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
     @staticmethod
-    def fake_page():
-        return MagicMock(goto=AsyncMock(), wait_for_selector=AsyncMock(), evaluate=AsyncMock(),
-                         is_closed=MagicMock(return_value=False))
+    def fake_page(width=1280):
+        """A TikTok page whose layout is `width` CSS pixels wide (narrower when a saved zoom shrank it)."""
+        page = MagicMock(goto=AsyncMock(), wait_for_selector=AsyncMock(), is_closed=MagicMock(return_value=False))
+        page.layout_width = width
+        page.evaluate = AsyncMock(side_effect=lambda script, *args: page.layout_width if "innerWidth" in script
+                                  else None)
+        page.cdp = MagicMock(send=AsyncMock())
+        page.context.new_cdp_session = AsyncMock(return_value=page.cdp)
+        return page
+
+    @staticmethod
+    def scrolls(page):
+        return sum("scrollIntoView" in call.args[0] for call in page.evaluate.await_args_list)
 
     def start_sign_in(self, page_cookies):
         self.page = self.fake_page()
@@ -266,14 +276,14 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_window(job)
         # tiktok.com/login only lists sign-in methods; the email page has the fields, scrolled into view.
         self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
-        self.assertIn("scrollIntoView", self.page.evaluate.await_args.args[0])
-        self.assertEqual(self.page.evaluate.await_count, 1)
+        self.assertEqual(self.scrolls(self.page), 1)
+        self.page.cdp.send.assert_not_awaited()  # A page laid out at full width is left alone.
         job.show = "qrcode"
         while job.show:
             await asyncio.sleep(0)
         await asyncio.sleep(0)
         self.assertEqual(self.page.goto.await_args.args[0], "https://www.tiktok.com/login/qrcode")
-        self.assertEqual(self.page.evaluate.await_count, 1)  # The QR code page has no fields.
+        self.assertEqual(self.scrolls(self.page), 1)  # The QR code page has no fields.
         job.show = "https://evil.example/"  # Only the listed TikTok pages can be opened.
         while job.show:
             await asyncio.sleep(0)
@@ -285,6 +295,31 @@ class RemoteBrowserTests(unittest.IsolatedAsyncioTestCase):
         while not replacement.goto.await_count:
             await asyncio.sleep(0)
         self.assertEqual(replacement.goto.await_args.args[0], "https://www.tiktok.com/login/phone-or-email/email")
+        job.cancel.set()
+        await asyncio.wait_for(task, 2)
+
+    async def test_zoomed_tiktok_page_gets_the_whole_window_back(self):
+        patch.object(remote, "CHECK_SECONDS", 0).start()
+        job = self.start_sign_in(lambda urls: [])
+        self.page.layout_width = 320  # TikTok zoomed to 400% in the saved profile.
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        override = ("Emulation.setDeviceMetricsOverride",
+                    {"width": 1280, "height": 800, "deviceScaleFactor": 0, "mobile": True})
+        self.assertEqual(self.page.cdp.send.await_args_list[0].args, override)
+        job.cancel.set()
+        await asyncio.wait_for(task, 2)
+
+    async def test_zooming_during_sign_in_is_undone_within_seconds(self):
+        patch.object(remote, "CHECK_SECONDS", 0).start()
+        job = self.start_sign_in(lambda urls: [])
+        task = asyncio.create_task(remote._sign_in("editor@example.com", job))
+        await self.wait_for_window(job)
+        self.page.cdp.send.assert_not_awaited()
+        self.page.layout_width = 426  # Zooming inside the live window zoomed TikTok to 300%.
+        while not self.page.cdp.send.await_count:
+            await asyncio.sleep(0)
+        self.assertEqual(self.page.cdp.send.await_args.args[0], "Emulation.setDeviceMetricsOverride")
         job.cancel.set()
         await asyncio.wait_for(task, 2)
 

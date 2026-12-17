@@ -182,6 +182,32 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("analysis", payload)  # Cleared with DELETE_FIELD.
 
 
+class SavedZoomTests(unittest.IsolatedAsyncioTestCase):
+    def page(self, width):
+        page = MagicMock(evaluate=AsyncMock(return_value=width))
+        page.cdp = MagicMock(send=AsyncMock())
+        page.context.new_cdp_session = AsyncMock(return_value=page.cdp)
+        return page
+
+    async def test_zoomed_page_is_laid_out_at_the_full_window_size(self):
+        page = self.page(320)
+        self.assertTrue(await tiktok.undo_saved_zoom(page))
+        page.cdp.send.assert_awaited_once_with(
+            "Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 800, "deviceScaleFactor": 0, "mobile": True})
+
+    async def test_full_width_or_unreadable_pages_are_left_alone(self):
+        for width in (1280, 1200, 0):
+            page = self.page(width)
+            self.assertFalse(await tiktok.undo_saved_zoom(page))
+            page.context.new_cdp_session.assert_not_awaited()
+        page = self.page(320)
+        page.evaluate.side_effect = RuntimeError("Navigation in progress")
+        self.assertFalse(await tiktok.undo_saved_zoom(page))
+        page = self.page(320)
+        page.cdp.send.side_effect = RuntimeError("Not supported")
+        self.assertFalse(await tiktok.undo_saved_zoom(page))
+
+
 class JobKindTests(unittest.TestCase):
     def setUp(self):
         self.scope = patch.dict(jobs._jobs, {}, clear=True)

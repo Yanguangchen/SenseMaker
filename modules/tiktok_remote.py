@@ -29,7 +29,7 @@ from firebase_admin import firestore
 from modules.config import get_setting
 from modules.database import init_db
 from modules.saved_links import library_owner_id
-from modules.tiktok import TikTokError, tiktok_signed_in
+from modules.tiktok import VIEWPORT, TikTokError, tiktok_signed_in, undo_saved_zoom
 
 PROFILE_COLLECTION = "sensemaker_tiktok_profiles"
 SIGN_IN_SECONDS = 600
@@ -43,9 +43,6 @@ SIGN_IN_PAGES = {
     "email": "https://www.tiktok.com/login/phone-or-email/email",
     "qrcode": "https://www.tiktok.com/login/qrcode",
 }
-# A desktop-sized window. In a short window TikTok squeezes its sign-in fields into a strip
-# with almost no height, which the live window cannot scroll.
-VIEWPORT = {"width": 1280, "height": 800}
 _FIRST_FIELD = 'form input:not([type="hidden"])'
 _OFF = {"off", "false", "0", "no", "none"}
 _ON = {"", "on", "true", "1", "yes", "auto"}
@@ -305,6 +302,7 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                     page = pages[0] if pages else await context.new_page()
                 try:
                     await page.goto(SIGN_IN_PAGES[name], wait_until="domcontentloaded", timeout=30_000)
+                    await undo_saved_zoom(page)
                     if name == "email":
                         # Bring the fields into view even if TikTok still lays the form out in a short box.
                         await page.wait_for_selector(_FIRST_FIELD, state="attached", timeout=8_000)
@@ -331,8 +329,12 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                     requested, job.show = job.show, ""
                     if requested in SIGN_IN_PAGES:
                         await show(requested)
+                due = time.monotonic() >= next_check
+                if due:
+                    next_check = time.monotonic() + CHECK_SECONDS
+                    await undo_saved_zoom(page)  # In case TikTok's zoom changes while the window is open.
                 asked = job.finish.is_set()
-                if asked or (watch and time.monotonic() >= next_check):
+                if asked or (watch and due):
                     if asked:
                         job.status = "checking"
                         job.notice = ""
@@ -347,7 +349,6 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                         job.notice = ("TikTok has not confirmed sign-in yet. Finish signing in or any puzzle in "
                                       "the window, then click Save TikTok sign-in again.")
                         job.status = "waiting"
-                    next_check = time.monotonic() + CHECK_SECONDS
                 await asyncio.sleep(0.5)
             else:
                 job.timed_out = True

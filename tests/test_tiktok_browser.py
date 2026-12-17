@@ -6,6 +6,9 @@ redirect, a verification puzzle and a sign-in wall.
 """
 
 import json
+import math
+import os
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from unittest.mock import patch
@@ -214,6 +217,65 @@ class TikTokBrowserTests(unittest.IsolatedAsyncioTestCase):
         rows, *_ = await self.collect([source], max_comments=5)
         self.assertEqual([row["source_type"] for row in rows], ["batch_warning"])
         self.assertIn("no caption or comments", rows[0]["raw_text"])
+
+
+# TikTok's sign-in page: a header, a scrolling middle with the form, and a sign-up bar and footer.
+# When the window is short the middle shrinks to nothing, hiding the fields.
+SIGN_IN_PAGE = """<!doctype html><body style="margin:0;height:100vh;display:flex;flex-direction:column">
+<header style="height:80px">TikTok</header>
+<main style="flex:1;min-height:0;overflow:auto"><h1>Log in</h1><div style="height:60px">Email or username</div>
+<form><input name="username" placeholder="Email or username"><input type="password"><button>Log in</button></form>
+</main><div style="height:70px">Don't have an account? Sign up</div><footer style="height:100px"></footer></body>"""
+FIELD_SHOWN = """() => {
+  const field = document.querySelector('input[name=username]').getBoundingClientRect();
+  const box = document.querySelector('main').getBoundingClientRect();
+  return field.height > 0 && field.top >= box.top && field.bottom <= box.bottom;
+}"""
+
+
+class SavedZoomBrowserTests(unittest.IsolatedAsyncioTestCase):
+    """A zoom level saved for tiktok.com in the browser profile, as in a Browserbase profile."""
+
+    async def asyncSetUp(self):
+        from playwright.async_api import Error, async_playwright
+
+        self.waits = patch("modules.tiktok.PAUSE_SCALE", 0.05)
+        self.waits.start()
+        self.addCleanup(self.waits.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        os.makedirs(os.path.join(folder.name, "Default"))
+        saved = {"last_modified": "13380000000000000", "zoom_level": math.log(4) / math.log(1.2)}  # 400%
+        with open(os.path.join(folder.name, "Default", "Preferences"), "w") as preferences:
+            json.dump({"partition": {"per_host_zoom_levels": {"x": {"www.tiktok.com": saved}}}}, preferences)
+        self.playwright = await async_playwright().start()
+        self.addAsyncCleanup(self.playwright.stop)
+        try:
+            # Full Chromium, like Browserbase: the headless shell has no saved zoom levels. It also
+            # connects ahead to sites it is about to open, so a dead proxy keeps it off the network.
+            self.context = await self.playwright.chromium.launch_persistent_context(
+                folder.name, channel="chromium", headless=True, no_viewport=True, args=["--window-size=1280,800"],
+                proxy={"server": "http://127.0.0.1:9"})
+        except Error:
+            self.skipTest("Full Chromium is not installed for Playwright")
+        self.addAsyncCleanup(self.context.close)
+        await self.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body=SIGN_IN_PAGE))
+        self.page = self.context.pages[0]
+
+    async def test_sign_in_fields_hidden_by_a_saved_zoom_are_shown_again(self):
+        await self.page.goto("https://www.tiktok.com/login/phone-or-email/email")
+        self.assertLess(await self.page.evaluate("innerWidth"), 400)  # Zoomed: a sliver of the window.
+        self.assertFalse(await self.page.evaluate(FIELD_SHOWN))
+        self.assertTrue(await tiktok.undo_saved_zoom(self.page))
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
+        self.assertTrue(await self.page.evaluate(FIELD_SHOWN))
+        await self.page.goto("https://www.tiktok.com/login/qrcode")
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)  # It lasts across pages.
+        self.assertFalse(await tiktok.undo_saved_zoom(self.page))
+
+    async def test_collection_pages_get_the_whole_window_too(self):
+        await tiktok._goto(self.page, tiktok.search_url("boycott"), tiktok.PageData())
+        self.assertEqual(await self.page.evaluate("innerWidth"), 1280)
 
 
 if __name__ == "__main__":
