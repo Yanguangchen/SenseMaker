@@ -3,7 +3,7 @@
 import asyncio
 import json
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from modules import collection_jobs as jobs
@@ -13,7 +13,7 @@ from modules.client_report import content_type, platform_label
 from modules.database import upsert_post
 from modules.engagement import snapshot
 from modules.record_management_ui import source_label
-from modules.signals import content_sources, is_analyzable
+from modules.signals import content_sources, is_analyzable, normalize_analysis
 
 VIDEO = {
     "id": "7312345678901234567", "desc": "  Thai products   boycott? #cambodia ", "createTime": "1765000000",
@@ -63,8 +63,100 @@ class LinkTests(unittest.TestCase):
 
     def test_estimate_counts_single_videos_once(self):
         sources = [tiktok.search_url("a"), "https://www.tiktok.com/@a/video/7312345678901234567"]
-        self.assertEqual(tiktok.estimate(sources, 10, 20), {"videos": 11, "comments": 220, "pages": 12})
+        seconds = sum(tiktok.source_seconds(url, 10, 20) for url in sources)
+        self.assertEqual(tiktok.estimate(sources, 10, 20),
+                         {"videos": 11, "comments": 220, "pages": 12, "seconds": seconds})
         self.assertEqual(tiktok.estimate(sources, 10, 0)["pages"], 2)
+
+
+class ChoosingVideosTests(unittest.TestCase):
+    @staticmethod
+    def video(ident, comments):
+        return {"id": ident, "desc": "", "author": {"uniqueId": "desk"}, "statsV2": {"commentCount": comments}}
+
+    def test_searches_and_hashtags_look_three_times_further_but_accounts_do_not(self):
+        search, tag = tiktok.search_url("oyoshi"), "https://www.tiktok.com/tag/boycott"
+        account, video = "https://www.tiktok.com/@desk", "https://www.tiktok.com/@desk/video/7312345678901234567"
+        self.assertEqual([tiktok.candidates(url, 10) for url in (search, tag, account, video)], [30, 30, 10, 10])
+        self.assertEqual(tiktok.candidates(search, 1), 3)
+        self.assertEqual(tiktok.candidates(search, tiktok.MAX_VIDEOS), tiktok.MAX_CANDIDATES)
+
+    def test_the_videos_with_the_most_comments_come_first_and_ties_keep_the_page_order(self):
+        counts = {"7300000000000000001": "4", "7300000000000000002": None, "7300000000000000003": "90",
+                  "7300000000000000004": "4", "7300000000000000005": "0", "7300000000000000006": "12"}
+        videos = {ident: self.video(ident, count) for ident, count in counts.items()}
+        videos["7300000000000000002"] = {"id": "7300000000000000002", "desc": ""}  # TikTok gave no count.
+        links = [f"https://www.tiktok.com/@desk/video/{ident}" for ident in [*counts, "7300000000000000007"]]
+        chosen = tiktok.most_commented(links, videos, 5)
+        self.assertEqual([link[-1] for link in chosen], ["3", "6", "1", "4", "5"])
+        self.assertEqual([link[-1] for link in tiktok.most_commented(links, videos, 10)],
+                         ["3", "6", "1", "4", "5", "2", "7"])
+        self.assertEqual(tiktok.most_commented(links, videos, 0), [])
+
+    def test_reported_comments_read_web_and_app_counts_and_ignore_invalid_ones(self):
+        self.assertEqual(tiktok.reported_comments({"statsV2": {"commentCount": "1200"}, "stats": {"commentCount": 3}}),
+                         1200)
+        self.assertEqual(tiktok.reported_comments({"stats": {"commentCount": 3}}), 3)
+        self.assertEqual(tiktok.reported_comments({"statistics": {"comment_count": 8}}), 8)
+        for item in (None, {}, {"stats": {"commentCount": "n/a"}}, {"stats": {"commentCount": -2}}):
+            with self.subTest(item=item):
+                self.assertIsNone(tiktok.reported_comments(item))
+
+    def test_each_source_gets_time_for_its_videos_and_comments(self):
+        search, video = tiktok.search_url("oyoshi"), "https://www.tiktok.com/@desk/video/7312345678901234567"
+        self.assertGreaterEqual(tiktok.source_seconds(search, 10, 20), 240)  # The earlier fixed limit.
+        page = tiktok.COMMENT_PAGE_SECONDS
+        self.assertEqual(tiktok.source_seconds(search, 10, 100) - tiktok.source_seconds(search, 10, 80), 10 * page)
+        self.assertEqual(tiktok.source_seconds(search, 10, 81) - tiktok.source_seconds(search, 10, 80), 10 * page)
+        self.assertEqual(tiktok.source_seconds(video, 10, 100) - tiktok.source_seconds(video, 10, 80), page)
+        self.assertEqual(tiktok.source_seconds(video, 30, 0), tiktok.source_seconds(video, 1, 0))
+        self.assertLess(tiktok.source_seconds(video, 10, 100), tiktok.source_seconds(search, 1, 100))
+        self.assertGreater(tiktok.source_seconds(search, 10, 0), 0)
+
+
+class RunLimitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_source_cut_short_by_the_run_limit_keeps_its_videos_and_later_ones_are_named(self):
+        sources = [tiktok.search_url(term) for term in ("first", "second", "third")]
+        video = {"url": "https://www.tiktok.com/@desk/video/7312345678901234567", "source_type": "tiktok_video",
+                 "target_url": sources[1]}
+
+        async def collect_source(context, url, *, on_record, **options):
+            if url == sources[1]:
+                on_record(video)
+                await asyncio.sleep(30)
+
+        @asynccontextmanager
+        async def browser(playwright):
+            yield MagicMock()
+
+        progress = []
+        with patch("modules.tiktok.collect_source", side_effect=collect_source), \
+             patch("modules.tiktok.source_seconds", return_value=60), \
+             patch.multiple("modules.tiktok", RUN_SECONDS=1.5, RUN_MARGIN_SECONDS=0, MIN_SOURCE_SECONDS=0.5):
+            rows = await tiktok.collect_tiktok(sources, context_factory=browser,
+                                               on_progress=lambda *step: progress.append(step))
+        notices = {row["target_url"]: row["raw_text"] for row in rows if row["source_type"] == "batch_warning"}
+        self.assertIn(video, rows)
+        self.assertEqual(list(notices), sources[1:])
+        self.assertIn("limit while reading this source. Finished videos were kept.", notices[sources[1]])
+        self.assertIn("Not collected", notices[sources[2]])
+        self.assertEqual([step[0] for step in progress], [1, 2, 3])
+
+    async def test_a_slow_source_within_the_run_is_reported_as_too_long(self):
+        source = tiktok.search_url("slow")
+
+        async def collect_source(context, url, **options):
+            await asyncio.sleep(30)
+
+        @asynccontextmanager
+        async def browser(playwright):
+            yield MagicMock()
+
+        with patch("modules.tiktok.collect_source", side_effect=collect_source), \
+             patch("modules.tiktok.source_seconds", return_value=0.3):
+            rows = await tiktok.collect_tiktok([source], context_factory=browser)
+        self.assertEqual([row["raw_text"] for row in rows],
+                         ["This TikTok source took too long. Finished videos were kept. Try fewer videos or comments."])
 
 
 class PageDataTests(unittest.TestCase):
@@ -112,6 +204,20 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn("Private Name", json.dumps(record))
         self.assertTrue(is_analyzable(record))
         self.assertEqual(content_sources(record), {"raw_text": record["raw_text"], "comment_1": "a", "comment_2": "b"})
+
+    def test_videos_are_analyzed_with_up_to_a_hundred_comments(self):
+        comments = [f"Comment {n}" for n in range(1, 102)]
+        record = tiktok.video_record(VIDEO, target_url="t", comments=comments, comment_limit=101)
+        sources = content_sources(record)
+        self.assertEqual(len(sources), 101)  # The caption and 100 comments.
+        self.assertEqual(sources["comment_100"], "Comment 100")
+        item = {"_id": "post_1", "translation": "", "sentiment": "Neutral", "risk_score": 1, "topics": [],
+                "monitor": {"thailand_relevance": "not_related", "signal_type": "none", "target_kind": "unclear",
+                            "target_names": [], "confidence": "high", "summary": "", "evidence": []}}
+        whole = normalize_analysis(item, {**record, "comments": comments[:100]}, [], "model")["monitor"]
+        self.assertEqual((whole["input_truncated"], whole["confidence"]), (False, "high"))
+        cut = normalize_analysis(item, record, [], "model")["monitor"]
+        self.assertEqual((cut["input_truncated"], cut["confidence"]), (True, "low"))
 
     def test_uncaptioned_videos_are_analyzed_through_their_comments_and_empty_ones_are_skipped(self):
         silent = {**VIDEO, "desc": ""}

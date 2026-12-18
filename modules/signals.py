@@ -18,19 +18,28 @@ RELEVANCE = {"explicit", "watchlist", "unclear", "not_related"}
 NON_CONTENT_TYPES = {"batch_error", "batch_warning", "emergency_fallback", "page_fallback", "permalink_fallback"}
 MAX_TEXT = 16000
 MAX_CONTEXT = 6000
+# Comments read with each record. TikTok collection is about the comments, and TikTok keeps each comment
+# short, so more of them fit.
+MAX_COMMENTS = 20
+MAX_TIKTOK_COMMENTS = 100
 
 
 def watch_terms(text: str) -> list[str]:
     return list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))[:100]
 
 
+def comment_limit(post: dict) -> int:
+    """How many of a record's comments are analyzed with it."""
+    return MAX_TIKTOK_COMMENTS if post.get("source_type") == "tiktok_video" else MAX_COMMENTS
+
+
 def content_sources(post: dict) -> dict[str, str]:
     sources = {"raw_text": str(post.get("raw_text", ""))[:MAX_TEXT]}
     if post.get("parent_text"):
         sources["parent_text"] = str(post["parent_text"])[:MAX_CONTEXT]
-    # Existing Facebook collection stores comments under their original post.
+    # Facebook and TikTok collection store comments under their original post.
     comments = post.get("comments") if isinstance(post.get("comments"), list) else []
-    for i, comment in enumerate(comments[:20], 1):
+    for i, comment in enumerate(comments[:comment_limit(post)], 1):
         if isinstance(comment, str) and comment.strip():
             sources[f"comment_{i}"] = comment[:MAX_CONTEXT]
     return sources
@@ -102,10 +111,11 @@ def normalize_analysis(item: dict, post: dict, targets: list[str], model: str) -
         target_kind = "unclear"
         notes.append("No named target could be grounded in the supplied evidence.")
     comments = post.get("comments") if isinstance(post.get("comments"), list) else []
+    limit = comment_limit(post)
     truncated = (len(str(post.get("raw_text", ""))) > MAX_TEXT
                  or len(str(post.get("parent_text", ""))) > MAX_CONTEXT
-                 or len(comments) > 20
-                 or any(len(str(c)) > MAX_CONTEXT for c in comments[:20]))
+                 or len(comments) > limit
+                 or any(len(str(c)) > MAX_CONTEXT for c in comments[:limit]))
     if truncated:
         notes.append("Only an excerpt of this record was analyzed; review the full source.")
     confidence = monitor.get("confidence", "low")
