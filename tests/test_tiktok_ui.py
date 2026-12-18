@@ -1,6 +1,7 @@
 """The TikTok card opens guided steps, starts one background collection and saves its videos."""
 
 import asyncio
+import math
 import time
 import unittest
 from contextlib import ExitStack
@@ -70,9 +71,31 @@ class TikTokWorkspaceTests(unittest.TestCase):
         self.assertEqual(app.session_state["tiktok_wizard_sources"], [
             "https://www.tiktok.com/@desk/video/7312345678901234567", tiktok.search_url("boycott"),
             tiktok.search_url("oyoshi")])
-        self.assertTrue(any("up to 21 videos and 420 comments" in caption.value for caption in app.caption))
+        sources = app.session_state["tiktok_wizard_sources"]
+        minutes = math.ceil(tiktok.estimate(sources, tiktok.DEFAULT_VIDEOS, tiktok.DEFAULT_COMMENTS)["seconds"] / 60)
+        self.assertLess(minutes, 60)
+        self.assertTrue(any(f"up to 21 videos and {21 * tiktok.DEFAULT_COMMENTS:,} comments" in caption.value
+                            and f"can take up to {minutes} minutes." in caption.value for caption in app.caption))
+        self.assertFalse(app.warning)
+        self.assertIn("the ones with the most comments", app.number_input(key="tiktok_video_limit").help)
+        self.assertIn("Accounts take their latest videos", app.number_input(key="tiktok_video_limit").help)
+        self.assertIn("reads up to 100 comments", app.number_input(key="tiktok_comment_limit").help)
         self.assertFalse(app.button(key="tiktok_wizard_step_next").disabled)
         self.collect.assert_not_called()
+
+    def test_a_collection_that_could_pass_the_run_limit_is_warned_about(self):
+        app = self.choose(self.open_tiktok(), "\n".join(f"topic {n}" for n in range(tiktok.MAX_SOURCES)))
+        app.number_input(key="tiktok_video_limit").set_value(tiktok.MAX_VIDEOS).run()
+        app.number_input(key="tiktok_comment_limit").set_value(tiktok.MAX_COMMENTS).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("can take up to 3 h." in caption.value for caption in app.caption))
+        self.assertIn("A collection stops after 3 hours", app.warning[0].value)
+        self.assertFalse(app.button(key="tiktok_wizard_step_next").disabled)  # Still allowed.
+
+    def test_durations_read_as_minutes_then_hours(self):
+        from dashboard import _duration
+        self.assertEqual([_duration(seconds) for seconds in (0, 59, 61, 3599, 3600, 3700, 10800)],
+                         ["1 minute", "1 minute", "2 minutes", "1 h", "1 h", "1 h 2 min", "3 h"])
 
     def test_invalid_links_block_the_next_step(self):
         app = self.choose(self.open_tiktok(), "", "https://www.facebook.com/groups/1")

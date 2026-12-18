@@ -8,11 +8,11 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-from modules.processor import _generate_content, analyze_posts_with_gemini
+from modules.processor import BATCH_CHARACTERS, _batches, _generate_content, analyze_posts_with_gemini
 from modules.gemini import GeminiError
 
 TEST_MODEL = "models/gemini-test-flash"
-from modules.signals import MAX_TEXT, is_flagged, normalize_analysis
+from modules.signals import MAX_COMMENTS, MAX_TEXT, content_sources, is_flagged, normalize_analysis
 
 
 def assessment(key="post_1", signal="boycott_call", text="Boycott the Thai project."):
@@ -66,6 +66,14 @@ class EvidenceTests(unittest.TestCase):
         result = normalize_analysis(assessment(), {"raw_text": "Boycott the Thai project." + "a" * MAX_TEXT}, [], "model")
         self.assertTrue(result["monitor"]["input_truncated"])
         self.assertEqual(result["monitor"]["confidence"], "low")
+
+    def test_posts_are_analyzed_with_their_first_twenty_comments(self):
+        post = {"raw_text": "Boycott the Thai project.", "comments": [f"Comment {n}" for n in range(1, 22)]}
+        self.assertEqual([key for key in content_sources(post) if key.startswith("comment_")],
+                         [f"comment_{n}" for n in range(1, MAX_COMMENTS + 1)])
+        self.assertTrue(normalize_analysis(assessment(), post, [], "model")["monitor"]["input_truncated"])
+        post["comments"] = post["comments"][:MAX_COMMENTS]
+        self.assertFalse(normalize_analysis(assessment(), post, [], "model")["monitor"]["input_truncated"])
 
     def test_khmer_and_thai_quotes_are_preserved_without_translation_matching(self):
         for text in ("កុំទិញទំនិញថៃ", "อย่าซื้อสินค้าไทย"):
@@ -170,6 +178,24 @@ class AnalysisBatchTests(unittest.TestCase):
         self.assertEqual(len(result), 9)
         self.assertIn("real-16", result)
         self.assertEqual(generate.call_count, 3)
+
+    def test_records_with_long_text_or_many_comments_go_in_smaller_batches(self):
+        short = self.posts(9)
+        self.assertEqual([len(batch) for batch in _batches(short)], [8, 1])
+        busy = [{"_id": f"real-{i}", "raw_text": "Boycott the Thai project.", "source_type": "tiktok_video",
+                 "comments": ["x" * 100] * 100} for i in range(8)]
+        self.assertEqual([len(batch) for batch in _batches(busy)], [3, 3, 2])
+        huge = {"_id": "huge", "raw_text": "Boycott the Thai project." + "a" * MAX_TEXT,
+                "comments": ["c" * 2000] * MAX_COMMENTS}
+        self.assertGreater(sum(map(len, content_sources(huge).values())), BATCH_CHARACTERS)
+        self.assertEqual([[post["_id"] for post in batch] for batch in _batches([short[0], huge, short[1]])],
+                         [["real-0"], ["huge"], ["real-1"]])
+        replies = [json.dumps({"results": [assessment(f"post_{i}") for i in range(1, size + 1)]}) for size in (3, 3, 2)]
+        with patch("modules.processor._generate_content", side_effect=replies) as generate:
+            result = analyze_posts_with_gemini(busy, api_key="test")
+        self.assertEqual(len(result), 8)
+        self.assertEqual(generate.call_count, 3)
+        self.assertIn('"comment_100"', generate.call_args_list[0].args[0])
 
     def test_hosted_time_budget_keeps_completed_batch_and_stops_further_requests(self):
         reply = json.dumps({"results": [assessment(f"post_{i}") for i in range(1, 9)]})

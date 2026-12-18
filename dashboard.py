@@ -71,17 +71,21 @@ from modules.reddit import CAMBODIA_URL, is_reddit_url, reddit_configured
 from modules.x import READ_PRICE_USD, X_SEARCHES, XClient, XError, collect_x, estimate_reads, x_configured
 from modules.websites import MAX_LINKS as MAX_WEBSITE_LINKS, WebsiteError, collect_websites, parse_website_links
 from modules.tiktok import (
-    DEFAULT_COMMENTS as TIKTOK_DEFAULT_COMMENTS, DEFAULT_VIDEOS as TIKTOK_DEFAULT_VIDEOS,
+    CANDIDATES_PER_VIDEO as TIKTOK_CANDIDATES_PER_VIDEO, DEFAULT_COMMENTS as TIKTOK_DEFAULT_COMMENTS,
+    DEFAULT_VIDEOS as TIKTOK_DEFAULT_VIDEOS, MAX_CANDIDATES as MAX_TIKTOK_CANDIDATES,
     MAX_COMMENTS as MAX_TIKTOK_COMMENTS, MAX_SOURCES as MAX_TIKTOK_SOURCES, MAX_VIDEOS as MAX_TIKTOK_VIDEOS,
-    TikTokError, collect_tiktok, collection_summary as tiktok_summary, estimate as tiktok_estimate,
-    parse_tiktok_sources, source_label as tiktok_source_label,
+    RUN_SECONDS as TIKTOK_RUN_SECONDS, TikTokError, collect_tiktok, collection_summary as tiktok_summary,
+    estimate as tiktok_estimate, parse_tiktok_sources, source_label as tiktok_source_label,
 )
 from modules.tiktok_remote import (
     SIGN_IN_MINUTES as TIKTOK_SIGN_IN_MINUTES, forget_sign_in_job, forget_tiktok_profile,
     remote_tiktok_configured, sign_in_job, start_sign_in, tiktok_proxies, tiktok_sign_in_status,
 )
 from modules.website_presets_ui import render_website_presets
-from modules.signals import NON_CONTENT_TYPES, SIGNAL_LABELS, is_analyzable, is_flagged, watch_terms
+from modules.signals import (
+    MAX_TIKTOK_COMMENTS as TIKTOK_ANALYZED_COMMENTS, NON_CONTENT_TYPES, SIGNAL_LABELS, is_analyzable, is_flagged,
+    watch_terms,
+)
 from modules.saved_links import is_facebook_link, library_owner_id, load_saved_links, parse_links, remove_saved_links, save_links
 from modules.sentiment_history import (
     NEWS_SOURCE, chart_spec, combined_history, load_history, news_sentiment_rows, persist_analysis_run,
@@ -2715,10 +2719,16 @@ def _render_tiktok_sources_step() -> None:
                                      "https://www.tiktok.com/tag/cambodia\nhttps://www.tiktok.com/@account",
                          help="Video, account, hashtag or search links. Short vm.tiktok.com links work too.")
     videos_column, comments_column = st.columns(2)
-    videos = videos_column.number_input("Videos per search, hashtag or account", min_value=1,
-                                        max_value=MAX_TIKTOK_VIDEOS, step=1, key="tiktok_video_limit")
-    comments = comments_column.number_input("Comments per video", min_value=0, max_value=MAX_TIKTOK_COMMENTS,
-                                            step=5, key="tiktok_comment_limit")
+    videos = videos_column.number_input(
+        "Videos per search, hashtag or account", min_value=1, max_value=MAX_TIKTOK_VIDEOS, step=1,
+        key="tiktok_video_limit",
+        help=(f"Searches and hashtags take their top videos: of the first {TIKTOK_CANDIDATES_PER_VIDEO}× this many "
+              f"results (up to {MAX_TIKTOK_CANDIDATES}), the ones with the most comments on TikTok. "
+              "Accounts take their latest videos."))
+    comments = comments_column.number_input(
+        "Comments per video", min_value=0, max_value=MAX_TIKTOK_COMMENTS, step=10, key="tiktok_comment_limit",
+        help=(f"In TikTok's own order, top comments first. Sentiment analysis reads up to "
+              f"{TIKTOK_ANALYZED_COMMENTS} comments with each video."))
     memo.update(searches=searches, links=links, videos=int(videos), comments=int(comments))
     sources, invalid = parse_tiktok_sources(links, searches)
     ready = not invalid and 0 < len(sources) <= MAX_TIKTOK_SOURCES
@@ -2734,10 +2744,23 @@ def _render_tiktok_sources_step() -> None:
     elif ready:
         bounds = tiktok_estimate(sources, int(videos), int(comments))
         st.caption(f"{len(sources)} source{'s' if len(sources) != 1 else ''} · up to {bounds['videos']:,} videos "
-                   f"and {bounds['comments']:,} comments · opens up to {bounds['pages']:,} TikTok pages.")
+                   f"and {bounds['comments']:,} comments · opens up to {bounds['pages']:,} TikTok pages · "
+                   f"can take up to {_duration(min(bounds['seconds'], TIKTOK_RUN_SECONDS))}.")
         if int(comments):
             st.caption("Reading comments opens each video's own page, which takes longer and uses more "
                        "Browserbase time. Set comments to 0 for captions and counts only.")
+        if bounds["seconds"] > TIKTOK_RUN_SECONDS:
+            st.warning(f"A collection stops after {TIKTOK_RUN_SECONDS // 3600} hours, and this one could take "
+                       "longer: sources it has not reached by then are skipped. Use fewer sources, videos or "
+                       "comments, or collect in more than one run.")
+
+
+def _duration(seconds: int) -> str:
+    minutes = max(1, -(-int(seconds) // 60))
+    if minutes < 60:
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
 
 
 def _start_tiktok_collection(email: str, sources: List[str], memo: Dict[str, Any], *, headless: bool) -> None:
@@ -2832,8 +2855,8 @@ def _render_tiktok_workspace(user_email: str = "") -> None:
         return
     with st.container(border=True, key="tiktok_overview"):
         st.subheader("TikTok")
-        st.caption("Collect video captions, public counts and comments from TikTok searches, hashtags, "
-                   f"accounts and videos. Up to {MAX_TIKTOK_SOURCES} sources per run.")
+        st.caption("Collect comments, captions and public counts from the top TikTok videos for your search "
+                   f"terms and hashtags, and from accounts and videos. Up to {MAX_TIKTOK_SOURCES} sources per run.")
         sources = st.session_state.get("tiktok_wizard_sources", [])
         st.caption(f"{len(sources)} source{'s' if len(sources) != 1 else ''} ready to collect.")
         collection = st.session_state.get("tiktok_collection")

@@ -5,7 +5,8 @@ a private Browserbase profile when Browserbase is configured, otherwise the
 server's own Chromium. It reads the data TikTok's own page loads, never the
 rendered layout where it can avoid it: the JSON embedded in each page and the
 JSON responses of TikTok's feed and comment requests. Rendered comment text is
-only a fallback.
+only a fallback. Searches and hashtags keep their top videos: those with the most
+comments among their first results.
 
 Captions, public counts and comment text are kept. Creator and commenter names,
 profiles and pictures are not stored; a video's link still names its account,
@@ -34,9 +35,23 @@ MAX_SOURCES = 20
 MAX_SEARCH_TERM = 100
 MAX_VIDEOS = 30
 DEFAULT_VIDEOS = 10
-MAX_COMMENTS = 50
-DEFAULT_COMMENTS = 20
-SOURCE_SECONDS = 240
+MAX_COMMENTS = 200
+DEFAULT_COMMENTS = 100
+# Searches and hashtags look through this many times the videos asked for, up to MAX_CANDIDATES, and
+# keep the ones with the most comments on TikTok.
+CANDIDATES_PER_VIDEO = 3
+MAX_CANDIDATES = 60
+RANKED_KINDS = {"search", "tag"}
+# Time allowed for each part of a source, generous enough for a slow page. TikTok's comment panel loads
+# about COMMENT_PAGE comments at a time.
+PAGE_LOAD_SECONDS = 45
+FEED_SECONDS = 120
+VIDEO_SECONDS = 25
+COMMENT_PAGE = 20
+COMMENT_PAGE_SECONDS = 6
+RUN_SECONDS = 3 * 60 * 60  # The longest one collection runs.
+RUN_MARGIN_SECONDS = 60  # Kept back at the end of a run, so its last source can finish cleanly.
+MIN_SOURCE_SECONDS = 30  # A source is not started with less of the run left.
 VERIFICATION_SECONDS = 45
 PAUSE_SCALE = 1.0  # Tests shorten the human-like pauses between page actions.
 NO_CAPTION = "(This TikTok video has no caption. Its comments are collected below.)"
@@ -333,6 +348,41 @@ def _video_parts(url: str) -> tuple[str, str]:
     return "", ""
 
 
+def reported_comments(item: dict | None) -> int | None:
+    """The number of comments TikTok reports for a video, if it gave one."""
+    if not isinstance(item, dict):
+        return None
+    return _count(item.get("statsV2"), item.get("stats"), item.get("statistics"),
+                  names=("commentCount", "comment_count"))
+
+
+def most_commented(links: list[str], videos: dict[str, dict], limit: int) -> list[str]:
+    """The `limit` video links with the most comments on TikTok, most first. Videos TikTok gave no count
+    for come last, and videos with the same count keep the page's order."""
+    def comments(link: str) -> int:
+        count = reported_comments(videos.get(_video_parts(link)[1]))
+        return -1 if count is None else count
+    return sorted(links, key=comments, reverse=True)[:max(0, limit)]
+
+
+def candidates(url: str, max_videos: int) -> int:
+    """How many of a source's videos are found before choosing: searches and hashtags look further, then
+    keep the videos with the most comments."""
+    if source_kind(url) in RANKED_KINDS:
+        return max(max_videos, min(max_videos * CANDIDATES_PER_VIDEO, MAX_CANDIDATES))
+    return max_videos
+
+
+def source_seconds(url: str, max_videos: int, max_comments: int) -> int:
+    """The time one source may take: its first page, which can be slow or show a verification puzzle,
+    then for searches, hashtags and accounts the scrolling, and each video's page and comments."""
+    video = VIDEO_SECONDS + COMMENT_PAGE_SECONDS * -(-max(0, max_comments) // COMMENT_PAGE)
+    first_page = PAGE_LOAD_SECONDS + VERIFICATION_SECONDS
+    if source_kind(url) in {"video", "short"}:
+        return first_page + video
+    return first_page + FEED_SECONDS + max(0, max_videos) * video
+
+
 # --- Reading pages ----------------------------------------------------------------------------
 
 class PageData:
@@ -622,7 +672,7 @@ async def undo_saved_zoom(page: Any) -> bool:
 
 async def _goto(page: Any, url: str, data: PageData) -> None:
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+        await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_LOAD_SECONDS * 1000)
     except Exception:
         # A slow page can still hold its data; a page that never opened cannot.
         if not urlsplit(page.url).hostname:
@@ -638,9 +688,7 @@ async def _load_comments(page: Any, data: PageData, video_id: str, limit: int) -
     if limit <= 0:
         return []
     await data.settle()
-    item = data.videos.get(video_id)
-    if item is not None and _count(item.get("statsV2"), item.get("stats"),
-                                   names=("commentCount", "comment_count")) == 0:
+    if reported_comments(data.videos.get(video_id)) == 0:
         return []  # Nothing to load, or comments are turned off.
     if not data.comment_texts(video_id):
         for selector in _COMMENT_BUTTONS:
@@ -758,12 +806,16 @@ async def collect_source(context: Any, url: str, *, max_videos: int, max_comment
             keep(await _read_video(page, data, url, target_url=url, comment_limit=max_comments))
             return records
         activity("Opening TikTok")
-        links = await _feed_videos(page, data, url, max_videos, activity)
+        links = await _feed_videos(page, data, url, candidates(url, max_videos), activity)
         if not links:
             if "/login" in urlsplit(page.url).path:
                 raise TikTokBlocked("TikTok asked to sign in before showing these videos. Sign in to TikTok in "
                                     "step 1, then collect again.")
             raise TikTokError("No TikTok videos were found on this page. Check the link or search terms.")
+        if source_kind(url) in RANKED_KINDS:
+            # The top videos for the search or hashtag: those with the most comments among its first
+            # results, leaving out any an earlier source already collected.
+            links = most_commented([link for link in links if link not in seen], data.videos, max_videos)
         for index, link in enumerate(links, 1):
             if link in seen:
                 continue
@@ -820,6 +872,9 @@ async def collect_tiktok(sources: list[str], *, max_videos: int = DEFAULT_VIDEOS
     sources = list(dict.fromkeys(sources))[:MAX_SOURCES]
     max_videos = max(1, min(int(max_videos), MAX_VIDEOS))
     max_comments = max(0, min(int(max_comments), MAX_COMMENTS))
+    budgets = [source_seconds(url, max_videos, max_comments) for url in sources]
+    needed = sum(budgets) + RUN_MARGIN_SECONDS
+    run_seconds = min(needed, RUN_SECONDS)
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -836,24 +891,34 @@ async def collect_tiktok(sources: list[str], *, max_videos: int = DEFAULT_VIDEOS
             context = await stack.enter_async_context(context_factory(playwright))
         elif owner:
             from modules.tiktok_remote import remote_tiktok_context
-            budget = min(len(sources) * SOURCE_SECONDS + 60, 3 * 60 * 60)
             outcome: dict[str, Any] = {}
             context = await stack.enter_async_context(
-                remote_tiktok_context(playwright, owner, timeout_seconds=budget, outcome=outcome))
+                remote_tiktok_context(playwright, owner, timeout_seconds=run_seconds, outcome=outcome))
             stack.push_async_callback(_note_sign_in, context, outcome)
         else:
             context = await _local_context(stack, playwright, headless)
+        # A run that could need longer than RUN_SECONDS stops short of the remote browser's own limit,
+        # which counts from before it opened. Otherwise each source's own limit is enough.
+        deadline = time.monotonic() + run_seconds - RUN_MARGIN_SECONDS if needed > RUN_SECONDS else float("inf")
         for index, url in enumerate(sources):
             def activity(message: str, count: int, url: str = url) -> None:
                 if on_activity:
                     on_activity(url, message, count)
+            left = deadline - time.monotonic()
             try:
-                async with asyncio.timeout(SOURCE_SECONDS):
+                if left < MIN_SOURCE_SECONDS:
+                    raise TikTokError(f"Not collected: this collection reached its {RUN_SECONDS // 3600}-hour "
+                                      "limit. Collect this source in another run.")
+                async with asyncio.timeout(min(budgets[index], left)):
                     await collect_source(context, url, max_videos=max_videos, max_comments=max_comments,
                                          seen=seen, on_record=record, on_activity=activity)
             except TimeoutError:
-                rows.append(warning(url, "This TikTok source took too long. Finished videos were kept. "
-                                         "Try fewer videos or comments."))
+                if left < budgets[index]:
+                    rows.append(warning(url, f"This collection reached its {RUN_SECONDS // 3600}-hour limit "
+                                             "while reading this source. Finished videos were kept."))
+                else:
+                    rows.append(warning(url, "This TikTok source took too long. Finished videos were kept. "
+                                             "Try fewer videos or comments."))
             except TikTokError as exc:
                 rows.append(warning(url, str(exc)))
             except Exception as exc:
@@ -888,9 +953,11 @@ def collection_summary(rows: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def estimate(sources: list[str], max_videos: int, max_comments: int) -> dict[str, int]:
-    """Upper bounds shown before collecting: each video with comments opens its own page."""
+    """Upper bounds shown before collecting: each video with comments opens its own page, and every
+    source has its own time limit."""
     singles = sum(source_kind(url) in {"video", "short"} for url in sources)
     feeds = len(sources) - singles
     videos = singles + feeds * max_videos
     pages = singles + feeds * (1 + (max_videos if max_comments > 0 else 0))
-    return {"videos": videos, "comments": videos * max_comments, "pages": pages}
+    seconds = sum(source_seconds(url, max_videos, max_comments) for url in sources)
+    return {"videos": videos, "comments": videos * max_comments, "pages": pages, "seconds": seconds}

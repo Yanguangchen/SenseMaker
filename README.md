@@ -236,10 +236,12 @@ Filters, sample counts and CSV export make findings reviewable. The existing ris
 field is displayed as **review priority**, not a judgment about people.
 
 These are model assessments, not confirmed events. Quote validation cannot prove
-that an interpretation is correct. Records are processed in batches of eight;
+that an interpretation is correct. Records are processed in batches of up to eight,
+fewer when their text is long (about 40,000 characters per batch);
 unknown/duplicate response IDs are rejected, and successful batches survive a later
 failure. Analysis has a 180-second request budget to leave time for saving results
 within the hosted runtime; unprocessed records can be retried using the error filter.
+Each record is analyzed with up to 20 of its comments, or 100 for a TikTok video.
 Long records are excerpted and visibly marked. No individual identities,
 nationalities or political affiliations are inferred. Counts refer to sampled records,
 not unique people or population sentiment. Live classification quality still needs
@@ -480,14 +482,18 @@ and [X developer access and credentials](https://docs.x.com/x-api/getting-starte
    hashtag (`/tag/…`) and search links, plus short `vm.tiktok.com` and `tiktok.com/t/…` links. Up to
    20 sources per run.
 2. Choose **Videos per search, hashtag or account** (1–30, default 10) and **Comments per video**
-   (0–50, default 20). The step shows the most videos, comments and TikTok pages the run can open.
-   Reading comments opens each video's own page; set comments to 0 for captions and counts only.
+   (0–200, default 100). Searches and hashtags take their top videos: of their first results (three
+   times the number chosen, up to 60), the ones with the most comments on TikTok, leaving out videos an
+   earlier source in the run already collected. Accounts take their latest videos. Comments come in
+   TikTok's own order, top comments first. The step shows the most videos, comments and TikTok pages
+   the run can open and how long it can take. Reading comments opens each video's own page; set
+   comments to 0 for captions and counts only.
 3. **Step 2 · Collect videos** starts a background collection. You can close the window or switch
    workspaces; **Cancel collection** keeps the videos already read. Videos save automatically under a
    `TikTok · <time>` dataset name and appear under the **TikTok** source in Sentiment Analysis.
 
-Each video becomes one record: its caption as `raw_text`, a comment sample as `comments` (analyzed with
-the caption, like Facebook comments), and TikTok's exact view, like, comment and share totals, which
+Each video becomes one record: its caption as `raw_text`, a comment sample as `comments` (up to 100
+are analyzed with the caption, like Facebook comments), and TikTok's exact view, like, comment and share totals, which
 also feed velocity checks and client reports. A video without a caption is analyzed through its
 comments. Creator and commenter names, profiles and pictures are not stored; the video link still names
 its account because TikTok has no link without it. Recollecting a video with new comments resets its
@@ -496,7 +502,9 @@ analysis to pending.
 TikTok has no open API for this, so collection drives Chrome and reads the data TikTok's own page loads:
 the JSON embedded in each page and the JSON responses of its search, feed and comment requests.
 Rendered comment text is only a fallback. Video downloads are blocked in the browser to save proxy
-data. Each source has a 4-minute budget; a slow source keeps its finished videos.
+data. Each source has its own time limit, from the number of videos and comments it reads, and a
+collection stops after 3 hours; a slow source keeps its finished videos, and a source the collection
+did not reach is named in a notice.
 
 **Browserbase.** With `BROWSERBASE_API_KEY` set, each approved Google account gets its own persistent
 Browserbase profile for TikTok, separate from its Facebook profile, recorded in

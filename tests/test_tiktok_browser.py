@@ -120,7 +120,7 @@ class TikTokSite:
             offset = int(query["offset"][0])
             return await route.fulfill(json={"status_code": 0, "has_more": offset + 3 < len(self.search_items),
                                              "item_list": self.search_items[offset:offset + 3]})
-        if parts.path == "/search/video" and query.get("q") == ["oyoshi"]:
+        if (parts.path == "/search/video" and query.get("q") == ["oyoshi"]) or parts.path == "/tag/oyoshi":
             return await route.fulfill(content_type="text/html", body=SEARCH_PAGE)
         if parts.path == "/search/video":
             return await route.fulfill(content_type="text/html",
@@ -190,6 +190,26 @@ class TikTokBrowserTests(unittest.IsolatedAsyncioTestCase):
                          [f"https://www.tiktok.com/@oyoshi.fan/video/73000000000000001{n}" for n in range(4)])
         self.assertTrue(all(len(row["comments"]) == 2 and row["target_url"] == source for row in rows))
         self.assertEqual(sum("offset=3" in url for url in self.site.requests), 1)  # The second results page loaded.
+
+    async def test_searches_and_hashtags_keep_their_most_commented_videos(self):
+        counts = [2, 40, 0, 15, 7, 30]
+        self.site.search_items = [item(f"73000000000000001{n}", "oyoshi.fan", f"Oyoshi review {n}", comments=count)
+                                  for n, count in enumerate(counts)]
+        search, tag = tiktok.search_url("oyoshi"), "https://www.tiktok.com/tag/oyoshi"
+        rows, *_ = await self.collect([search, tag], max_videos=2, max_comments=0)
+        link = "https://www.tiktok.com/@oyoshi.fan/video/73000000000000001{}".format
+        # Each looks through its first 6 results; the hashtag leaves out the search's videos.
+        self.assertEqual([(row["url"], row["target_url"]) for row in rows],
+                         [(link(1), search), (link(5), search), (link(3), tag), (link(4), tag)])
+        self.assertEqual([row["reported_comment_count"] for row in rows], [40, 30, 15, 7])
+
+    async def test_the_chosen_videos_are_opened_for_their_comments(self):
+        self.site.search_items = [item(f"73000000000000001{n}", "oyoshi.fan", f"Oyoshi review {n}", comments=count)
+                                  for n, count in enumerate([1, 9, 5])]
+        rows, *_ = await self.collect([tiktok.search_url("oyoshi")], max_videos=1, max_comments=4)
+        chosen = "https://www.tiktok.com/@oyoshi.fan/video/730000000000000011"
+        self.assertEqual([(row["url"], row["comments"]) for row in rows], [(chosen, [f"11 comment {n}" for n in range(4)])])
+        self.assertEqual([url for url in self.site.requests if "/video/73" in url], [chosen])
 
     async def test_search_without_comments_uses_results_without_opening_videos(self):
         rows, *_ = await self.collect([tiktok.search_url("oyoshi")], max_videos=3, max_comments=0)

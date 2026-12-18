@@ -7,7 +7,7 @@ import logging
 import re
 import ssl
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -32,6 +32,9 @@ INITIAL_BACKOFF_S = 2.0
 
 DEFAULT_MODEL = AUTO_MODEL
 BATCH_SIZE = 8
+# Records with long text or many comments go in smaller batches, so each answer stays well within the
+# time a request may take.
+BATCH_CHARACTERS = 40_000
 
 
 def _generate_content(prompt: str, api_key: str, model_name: str, timeout: float = 90,
@@ -74,6 +77,21 @@ def _generate_content(prompt: str, api_key: str, model_name: str, timeout: float
         raise GeminiError(f"Gemini did not return a complete analysis (finish reason: {redact(str(finish), api_key)}). {hint}")
     return "".join(part.get("text", "") for part in candidates[0].get("content", {}).get("parts", [])
                    if not part.get("thought"))
+
+
+def _batches(posts: List[Dict[str, Any]]) -> Iterator[List[Dict[str, Any]]]:
+    """The records in order, up to BATCH_SIZE at a time and fewer when their text is long."""
+    batch: List[Dict[str, Any]] = []
+    size = 0
+    for post in posts:
+        length = sum(len(text) for text in content_sources(post).values())
+        if batch and (len(batch) >= BATCH_SIZE or size + length > BATCH_CHARACTERS):
+            yield batch
+            batch, size = [], 0
+        batch.append(post)
+        size += length
+    if batch:
+        yield batch
 
 
 def _build_batch_prompt(posts: List[Dict[str, Any]], index_map: Dict[str, str],
@@ -287,13 +305,14 @@ def analyze_posts(
     out = AnalysisResults()
     deadline = time.monotonic() + 180
     use_schema = provider == "gemini"
-    for offset in range(0, len(selected), BATCH_SIZE):
+    done = 0
+    for batch in _batches(selected):
+        offset, done = done, done + len(batch)
         if time.monotonic() >= deadline - 1:
             message = "Analysis time budget reached. Completed results are kept; retry the remaining error records."
             out.errors.append(message)
             _status(message)
             break
-        batch = selected[offset:offset + BATCH_SIZE]
         index_map = {f"post_{i}": p["_id"] for i, p in enumerate(batch, 1)}
         by_id = {p["_id"]: p for p in batch}
         prompt = _build_batch_prompt(batch, index_map, targets)
