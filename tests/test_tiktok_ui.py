@@ -230,6 +230,13 @@ class TikTokSignInWindowTests(unittest.TestCase):
         self.assertTrue(any(f"after {SIGN_IN_MINUTES} minutes" in message.value for message in app.warning))
         self.assertTrue(app.button(key="tiktok_sign_in_btn"))
 
+    def test_window_closed_on_a_zoom_it_could_not_undo_offers_a_new_profile(self):
+        self.job.status, self.job.fresh_profile, self.job.timed_out = "complete", True, True
+        app = AppTest.from_string(self.script).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("new TikTok browser profile" in message.value for message in app.success))
+        self.assertFalse(app.warning)
+
     def test_sign_in_found_when_time_ran_out_is_saved(self):
         self.job.status, self.job.timed_out, self.job.signed_in = "complete", True, True
         app = AppTest.from_string(self.script).run()

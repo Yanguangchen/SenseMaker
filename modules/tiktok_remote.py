@@ -13,12 +13,15 @@ captchas Browserbase supports, and record neither video nor logs.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import threading
 import time
+import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -29,7 +32,7 @@ from firebase_admin import firestore
 from modules.config import get_setting
 from modules.database import init_db
 from modules.saved_links import library_owner_id
-from modules.tiktok import VIEWPORT, TikTokError, tiktok_signed_in, undo_saved_zoom
+from modules.tiktok import VIEWPORT, TikTokError, ZoomCheck, check_zoom, tiktok_signed_in
 
 PROFILE_COLLECTION = "sensemaker_tiktok_profiles"
 SIGN_IN_SECONDS = 600
@@ -44,6 +47,9 @@ SIGN_IN_PAGES = {
     "qrcode": "https://www.tiktok.com/login/qrcode",
 }
 _FIRST_FIELD = 'form input:not([type="hidden"])'
+# A Chrome extension the sign-in window's sessions load, which keeps each page at 100% zoom: a zoom
+# saved in the profile can hide TikTok's sign-in fields, and Chrome's remote control cannot reset it.
+ZOOM_EXTENSION = Path(__file__).with_name("tiktok_zoom_extension")
 # Chrome's own windows open outside the page, where the live window's clicks cannot reach them,
 # and the page ignores every click until someone answers them. Chrome opens one ("Open xdg-open?")
 # when a page tries to open an app through a link such as snssdk1233: (the TikTok app) or mailto:.
@@ -107,6 +113,15 @@ def session_options(context_id: str, timeout_seconds: int) -> dict[str, Any]:
     if proxies:
         options["proxies"] = proxies
     return options
+
+
+def zoom_extension_zip() -> bytes:
+    """The zoom extension as the zip file Browserbase takes."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(ZOOM_EXTENSION.iterdir()):
+            archive.write(path, path.name)
+    return buffer.getvalue()
 
 
 def _profile_ref(email: str):
@@ -184,22 +199,44 @@ def _acquire(email: str, seconds: int) -> tuple[str, str]:
     return context_id, lease
 
 
+def _delete_browser_profile(context_id: str) -> None:
+    with Browserbase(api_key=get_setting("BROWSERBASE_API_KEY"), max_retries=0, timeout=20) as bb:
+        try:
+            bb.contexts.delete(context_id)
+        except NotFoundError:
+            pass
+
+
 def _release(email: str, lease: str, outcome: dict[str, Any]) -> None:
+    """Unlock the profile and save its sign-in status.
+
+    outcome["replace_profile"] asks for a new browser profile next time, if this one is not signed in.
+    """
     ref = _profile_ref(email)
 
     @firestore.transactional
-    def release(transaction):
+    def release(transaction) -> str:
         record = ref.get(transaction=transaction).to_dict() or {}
         if record.get("lease") != lease:
-            return  # A stale worker must not unlock or relabel a newer task's profile.
+            return ""  # A stale worker must not unlock or relabel a newer task's profile.
         updates: dict[str, Any] = {"lease": "", "busy_until": 0}
         if "signed_in" in outcome:
             updates["signed_in"] = bool(outcome["signed_in"])
             if outcome["signed_in"] and not record.get("signed_in"):
                 updates["signed_in_at"] = time.time()
+        replaced = ""
+        if outcome.get("replace_profile") and outcome.get("signed_in") is False:
+            replaced = record.get("context_id") or ""
+            updates["context_id"] = ""  # The next task creates a new profile.
         transaction.update(ref, updates)
+        return replaced
 
-    release(init_db().transaction())
+    replaced = release(init_db().transaction())
+    if replaced:
+        try:
+            _delete_browser_profile(replaced)
+        except Exception:
+            log.warning("A replaced TikTok browser profile could not be deleted at Browserbase")
 
 
 def safe_error(exc: Exception) -> str:
@@ -216,23 +253,64 @@ def safe_error(exc: Exception) -> str:
     return "TikTok's remote browser could not connect. Please try again."
 
 
+def _failure(exc: Exception) -> str:
+    """A provider error in brief, without its message, which can hold connection details."""
+    status = getattr(exc, "status_code", 0)
+    return f"status {status}" if status else type(exc).__name__
+
+
+async def _upload_zoom_extension(bb: Any, outcome: dict[str, Any]) -> str:
+    """Upload the zoom extension for one session: its ID, or "" if Browserbase did not take it."""
+    try:
+        extension = await bb.extensions.create(
+            file=("sensemaker-page-zoom.zip", zoom_extension_zip(), "application/zip"))
+        return extension.id
+    except Exception as exc:
+        outcome["zoom_extension"] = f"not uploaded ({_failure(exc)})"
+        log.warning("Browserbase did not take the TikTok page zoom extension (%s)", _failure(exc))
+        return ""
+
+
+async def _start_session(bb: Any, options: dict[str, Any], extension_id: str, outcome: dict[str, Any]) -> Any:
+    """Start a session with the zoom extension, or without it if Browserbase refuses it."""
+    if extension_id:
+        try:
+            session = await bb.sessions.create(**options, extension_id=extension_id)
+        except Exception as exc:
+            if getattr(exc, "status_code", 0) in {402, 429}:
+                raise  # A usage limit refuses a session without the extension too.
+            outcome["zoom_extension"] = f"refused ({_failure(exc)})"
+            log.warning("Browserbase did not start a TikTok session with the page zoom extension (%s)",
+                        _failure(exc))
+        else:
+            outcome["zoom_extension"] = "in the session"
+            return session
+    return await bb.sessions.create(**options)
+
+
 @asynccontextmanager
 async def remote_tiktok_context(playwright: Any, email: str, *, timeout_seconds: int,
-                                outcome: dict[str, Any] | None = None, on_ready=None):
+                                outcome: dict[str, Any] | None = None, on_ready=None,
+                                zoom_extension: bool = False):
     """The account's TikTok browser profile, saved and unlocked however the task ends.
 
-    Set outcome["signed_in"] inside the block to update the saved sign-in status.
+    Set outcome["signed_in"] inside the block to update the saved sign-in status. With zoom_extension,
+    the session also loads the zoom extension if Browserbase takes it, and outcome["zoom_extension"]
+    says how that went.
     """
     if not remote_tiktok_configured():
         raise TikTokError("TikTok's remote browser is not configured yet.")
     outcome = {} if outcome is None else outcome
-    lease = ""
+    lease = extension_id = ""
     browser = session = None
     try:
         context_id, lease = await asyncio.to_thread(_acquire, email, timeout_seconds)
         async with AsyncBrowserbase(api_key=get_setting("BROWSERBASE_API_KEY"), max_retries=0, timeout=20) as bb:
             try:
-                session = await bb.sessions.create(**session_options(context_id, timeout_seconds))
+                if zoom_extension:
+                    extension_id = await _upload_zoom_extension(bb, outcome)
+                session = await _start_session(bb, session_options(context_id, timeout_seconds), extension_id,
+                                               outcome)
                 browser = await playwright.chromium.connect_over_cdp(session.connect_url, timeout=30_000)
                 context = browser.contexts[0]
                 if on_ready:
@@ -258,6 +336,11 @@ async def remote_tiktok_context(playwright: Any, email: str, *, timeout_seconds:
                             pass
                         # Browserbase saves profile changes shortly after the session closes.
                         await asyncio.sleep(3)
+                    if extension_id:
+                        try:
+                            await bb.extensions.delete(extension_id)
+                        except Exception:
+                            log.warning("The TikTok page zoom extension could not be removed from Browserbase")
     except Exception as exc:
         raise TikTokError(safe_error(exc)) from None
     finally:
@@ -271,11 +354,7 @@ def forget_tiktok_profile(email: str) -> None:
     record = ref.get(timeout=15).to_dict() or {}
     _check_available(record)
     if record.get("context_id"):
-        with Browserbase(api_key=get_setting("BROWSERBASE_API_KEY"), max_retries=0, timeout=20) as bb:
-            try:
-                bb.contexts.delete(record["context_id"])
-            except NotFoundError:
-                pass
+        _delete_browser_profile(record["context_id"])
     ref.delete()
 
 
@@ -289,6 +368,7 @@ class SignInJob:
     timed_out: bool = False
     closes_at: float = 0  # Wall-clock time the window closes by itself.
     show: str = ""  # A SIGN_IN_PAGES key the person asked the window to open.
+    fresh_profile: bool = False  # A zoom the window could not undo: the next window gets a new profile.
     finish: threading.Event = field(default_factory=threading.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
     finished_at: float = 0
@@ -325,16 +405,46 @@ async def _turn_off_passkey_window(page: Any) -> None:
         log.info("Passkey requests could not be kept out of the TikTok sign-in window")
 
 
+def _zoom_notice(check: ZoomCheck, extension: str, fresh_profile: bool) -> str:
+    """What the window says when TikTok's page stays zoomed in, with what it found for support."""
+    details = "; ".join(part for part in (check.seen, extension and f"zoom extension: {extension}", *check.steps)
+                        if part).replace("`", "'")
+    notice = ("TikTok's page opened zoomed in and this window could not undo it, so TikTok's sign-in fields "
+              "may not show.")
+    if fresh_profile:
+        notice += (" Click **Close window**, then open the TikTok window again: it will start with a new TikTok "
+                   "browser profile.")
+    return (f"{notice} If the page stays zoomed in, send a screenshot of this message to your SenseMaker "
+            f"administrator. Details: `{details}`")
+
+
 async def _sign_in(email: str, job: SignInJob) -> None:
     from playwright.async_api import Error as BrowserError, async_playwright
 
     outcome: dict[str, Any] = {}
     async with async_playwright() as playwright:
         async with remote_tiktok_context(playwright, email, timeout_seconds=SIGN_IN_SECONDS + 30, outcome=outcome,
-                                         on_ready=lambda url: setattr(job, "live_url", url)) as context:
+                                         on_ready=lambda url: setattr(job, "live_url", url),
+                                         zoom_extension=True) as context:
             await context.add_init_script(_APP_LINK_GUARD)
             page = context.pages[0] if context.pages else await context.new_page()
             prepared = None
+            # A profile that is already signed in opened the window for a puzzle or another account,
+            # so only a new sign-in saves and closes the window by itself.
+            watch = not await tiktok_signed_in(context)
+            zoom_notice = ""
+
+            def report(check: ZoomCheck) -> None:
+                nonlocal zoom_notice
+                if check.shrunk and not check.fixed:
+                    # The zoom may be kept in the profile, and would hide the fields in every window:
+                    # a profile that is not signed in is replaced when this window closes.
+                    outcome["replace_profile"] = watch
+                    job.notice = zoom_notice = _zoom_notice(check, outcome.get("zoom_extension", ""), watch)
+                elif not check.shrunk and not check.steps:  # Measured at full width.
+                    outcome.pop("replace_profile", None)
+                    if zoom_notice and job.notice == zoom_notice:
+                        job.notice = zoom_notice = ""
 
             async def show(name: str) -> None:
                 nonlocal page, prepared
@@ -349,7 +459,7 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                     # or opening another TikTok page would not, and the page would stay frozen.
                     await page.goto("about:blank", timeout=10_000)
                     await page.goto(SIGN_IN_PAGES[name], wait_until="domcontentloaded", timeout=30_000)
-                    await undo_saved_zoom(page)
+                    report(await check_zoom(page))
                     if name == "email":
                         # Bring the fields into view even if TikTok still lays the form out in a short box.
                         await page.wait_for_selector(_FIRST_FIELD, state="attached", timeout=8_000)
@@ -360,9 +470,6 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                     pass  # The person can finish a slow page load in the live window.
 
             await show("email")
-            # A profile that is already signed in opened the window for a puzzle or another account,
-            # so only a new sign-in saves and closes the window by itself.
-            watch = not await tiktok_signed_in(context)
             job.status = "waiting"
             job.closes_at = time.time() + SIGN_IN_SECONDS
             deadline = time.monotonic() + SIGN_IN_SECONDS
@@ -400,6 +507,7 @@ async def _sign_in(email: str, job: SignInJob) -> None:
                 job.timed_out = True
             # Closed or out of time: keep whatever was finished and record whether TikTok is signed in.
             outcome["signed_in"] = job.signed_in = await tiktok_signed_in(context)
+            job.fresh_profile = bool(outcome.get("replace_profile")) and not job.signed_in
             job.status = "saving"
             job.live_url = ""
 

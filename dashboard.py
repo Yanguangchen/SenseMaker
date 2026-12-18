@@ -2574,6 +2574,9 @@ def _render_tiktok_sign_in_progress(email: str, job_id: str) -> None:
             st.session_state["tiktok_sign_in_error"] = job.error
         elif job.signed_in:
             st.session_state["tiktok_sign_in_notice"] = "TikTok sign-in saved. You can now collect videos."
+        elif job.fresh_profile:
+            st.session_state["tiktok_sign_in_notice"] = (
+                "TikTok window closed. Open it again to start with a new TikTok browser profile.")
         elif job.timed_out:
             st.session_state["tiktok_sign_in_warning"] = (
                 f"The TikTok window closed after {TIKTOK_SIGN_IN_MINUTES} minutes without a sign-in. Your "

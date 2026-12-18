@@ -183,6 +183,7 @@ SenseMaker/
     ├── x.py                   # X recent-search collector
     ├── tiktok.py              # TikTok links, page data and browser collection
     ├── tiktok_remote.py       # Private Browserbase TikTok profiles and sign-in
+    ├── tiktok_zoom_extension/ # Chrome extension keeping the TikTok sign-in window at 100% zoom
     ├── google_news.py         # Google News searches and boycott/border-tension keyword scan
     ├── news_risk.py           # Saved news scans and border-tension risk charts
     ├── openai.py              # OpenAI Responses API transport
@@ -514,7 +515,14 @@ used in the window, so it ignores TikTok's attempts to open the app (which would
 behind a Chrome prompt). The same window is how to finish a verification puzzle by hand: complete it and click
 **Close window**. The profile keeps what you finished either way, including when the window runs out
 of time. **Remove TikTok sign-in** deletes the
-profile at Browserbase. Use a dedicated TikTok account: TikTok can restrict accounts it treats as automated.
+profile at Browserbase.
+
+A zoom level saved in the browser profile can make TikTok lay its sign-in page out in a sliver of the
+window, hiding the fields. Each sign-in session therefore loads a small Chrome extension
+(`modules/tiktok_zoom_extension`), uploaded to Browserbase for that session and deleted afterwards, which
+keeps every page at 100%. If Browserbase does not take it, the window resets the zoom on Chrome's own
+settings pages instead. If a page still opens zoomed in, the window shows what it measured and tried;
+closing the window then gives the next one a new TikTok browser profile, unless the profile is signed in. Use a dedicated TikTok account: TikTok can restrict accounts it treats as automated.
 
 **Limits.** TikTok blocks automated browsers more aggressively than Facebook. A verification puzzle
 Browserbase does not solve within 45 seconds, or a sign-in wall, ends that source with a notice naming
